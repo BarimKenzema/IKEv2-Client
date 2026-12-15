@@ -1,4 +1,4 @@
-name: AsadVPN 0.4.1 - strongSwan negotiation lab
+name: AsadVPN 0.4.2 - strongSwan negotiation lab
 on: workflow_dispatch
 permissions:
   contents: read
@@ -134,7 +134,7 @@ jobs:
           var logfile=Path.Combine(Path.GetTempPath(),"Asad-"+Guid.NewGuid().ToString("N")+".log");
           var gate=new object();void Log(string s){lock(gate){Console.WriteLine(s);File.AppendAllText(logfile,s+Environment.NewLine);}}
           string Get(JsonElement e,string k,string fallback="")=>e.TryGetProperty(k,out var v)?v.GetString()??fallback:fallback;
-          Console.WriteLine("AsadVPN | strongSwan lab 0.4.1\nShare only this log: "+logfile);
+          Console.WriteLine("AsadVPN | strongSwan lab 0.4.2\nShare only this log: "+logfile);
           try {
             Log("Windows build: "+Environment.OSVersion.Version.Build);
             Console.Write("Encrypted servers.txt path (or drag file here): ");
@@ -185,9 +185,9 @@ jobs:
               Console.WriteLine("Trusted providers only. TEST = negotiation; DATA = temporarily route 1.0.0.1/32 and test Cloudflare TLS. Enter skips.");
               bool eligible=cert!=null&&!ca&&Get(s,"remoteId").Length==0&&Uri.CheckHostName(host)==UriHostNameType.IPv4;
               if(eligible)Console.WriteLine("MD5 = legacy EAP-MD5 negotiation only, weaker, no MSK. Only if authorized and expected by this pinned provider.");
-              if(eligible)Console.WriteLine("MD5DATA = legacy EAP-MD5 + single destination test only.");
+              if(eligible)Console.WriteLine("MD5DATA = single destination; MD5FULL = legacy EAP-MD5 IPv4 trial with pinned provider.");
               Console.WriteLine("FULL = temporary system IPv4 trial, local console only. DNS and IPv6 NOT protected. May interrupt other apps.");
-              var mode=Console.ReadLine()?.Trim().ToUpperInvariant();bool legacy=eligible&&(mode=="MD5"||mode=="MD5DATA"),full=mode=="FULL",dataMode=mode=="DATA"||full||(legacy&&mode=="MD5DATA");
+              var mode=Console.ReadLine()?.Trim().ToUpperInvariant();bool legacy=eligible&&(mode=="MD5"||mode=="MD5DATA"||mode=="MD5FULL"),full=mode=="FULL"||(legacy&&mode=="MD5FULL"),dataMode=mode=="DATA"||full||(legacy&&mode=="MD5DATA");
               if(!legacy&&!dataMode&&mode!="TEST")continue;
               if(full){Console.WriteLine("Close sensitive apps. Type IPV4 to confirm; no kill switch, DNS or IPv6 protection.");if(Console.ReadLine()!="IPV4")continue;}
               Log("Mode: "+mode);
@@ -196,7 +196,22 @@ jobs:
               if(root.GetProperty("expiry").GetInt64()<=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())return;
               try{await Test();}catch(Exception ex){Log("Session stopped: "+ex.GetType().Name+". Check adapter and routes before retrying.");return;}
               async Task Test(){
-                IPAddress Source(IPAddress dest){using var sock=new Socket(AddressFamily.InterNetwork,SocketType.Dgram,ProtocolType.Udp);sock.Connect(dest,443);return ((IPEndPoint)sock.LocalEndPoint!).Address;}
+                IPAddress Source(IPAddress dest){using var sock=new Socket(dest.AddressFamily,SocketType.Dgram,ProtocolType.Udp);sock.Connect(dest,443);return ((IPEndPoint)sock.LocalEndPoint!).Address;}
+                string[] Audit(string stage,IPAddress? tunnel=null){
+                  try{
+                    var dns=NetworkInterface.GetAllNetworkInterfaces().Where(x=>x.OperationalStatus==OperationalStatus.Up&&x.NetworkInterfaceType!=NetworkInterfaceType.Loopback).SelectMany(x=>x.GetIPProperties().DnsAddresses).Distinct().ToArray();
+                    int via=0,other=0,v6=0,unknown=0;
+                    foreach(var dest in dns){
+                      if(dest.AddressFamily==AddressFamily.InterNetworkV6){v6++;continue;}
+                      try{if(Source(dest).Equals(tunnel))via++;else other++;}catch(SocketException){unknown++;}
+                    }
+                    Log(stage+" configured DNS targets: IPv4="+(via+other+unknown)+" IPv6="+v6+(tunnel==null?"":" IPv4 via tunnel="+via+" other="+other+" unknown="+unknown));
+                    try{var chosen=Source(IPAddress.Parse("2606:4700:4700::1111"));Log(stage+" IPv6 route sample: source selected outside IPv4 tunnel");}
+                    catch(SocketException){Log(stage+" IPv6 route sample: no source selected");}
+                    return dns.Select(x=>x.ToString()).OrderBy(x=>x).ToArray();
+                  }catch(Exception ex){Log(stage+" audit unavailable: "+ex.GetType().Name);return [Guid.NewGuid().ToString()];}
+                }
+                var dnsBefore=full?Audit("Before"):Array.Empty<string>();
                 var gateway=host;
                 IPAddress[] samples=[];IPAddress[] original=[];
                 if(full){
@@ -255,6 +270,7 @@ jobs:
                       await tls.AuthenticateAsClientAsync(new System.Net.Security.SslClientAuthenticationOptions{TargetHost="one.one.one.one"},tlsTime.Token);
                       Log("Verified TLS ms: "+timer.ElapsedMilliseconds);
                       if(full){
+                        Audit("During",ip);
                         Log("IPv4 trial: press Q to disconnect; automatic disconnect after 45 seconds");
                         for(int t=0;t<45;t++){
                           if(p.HasExited||!RoutesOk()){Log("Route or engine state changed; ending trial");break;}
@@ -271,7 +287,8 @@ jobs:
                   if(!p.WaitForExit(12000))Log("Still waiting for shutdown after 12 seconds");
                   if(!p.WaitForExit(18000)){Log("Forced engine stop; verify network state");p.Kill(true);p.WaitForExit();}
                   await stderr;Log("Shutdown ms: "+elapsed.ElapsedMilliseconds);Log("Engine exit: "+p.ExitCode);if(dataMode){await Task.Delay(1000);if(NetworkInterface.GetAllNetworkInterfaces().Any(x=>!before.Contains(x.Id)&&x.Name.StartsWith("dhc-vpn",StringComparison.OrdinalIgnoreCase))){Log("Tunnel adapter still present; stop and check network");throw new InvalidOperationException();}Log("Probe adapter no longer visible");
-                    if(full){if(!samples.Select(Source).SequenceEqual(original)){Log("Source selections differ after cleanup; check routes");throw new InvalidOperationException();}Log("All three original IPv4 source selections restored");}}if(p.ExitCode!=0)throw new InvalidOperationException();
+                    if(full){if(!samples.Select(Source).SequenceEqual(original)){Log("Source selections differ after cleanup; check routes");throw new InvalidOperationException();}Log("All three original IPv4 source selections restored");
+                      if(!dnsBefore.SequenceEqual(Audit("After"))){Log("DNS target set changed or audit unavailable; review network before retry");throw new InvalidOperationException();}Log("Active DNS target set matches baseline");}}if(p.ExitCode!=0)throw new InvalidOperationException();
                 }
               }
             }
@@ -294,7 +311,7 @@ jobs:
           'Diagnostic only. Extract entire folder. Use isolated x64 Windows VM. Admin required. FULL temporarily changes system IPv4 routing. No DNS, IPv6 or revocation protection. Close cleanly. Do not redistribute this lab build.' | Set-Content ../release/READ-ME.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: AsadDiagnostic-0.4.1-x64
+          name: AsadDiagnostic-0.4.2-x64
           path: release/
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
