@@ -1,4 +1,4 @@
-name: AsadVPN 0.3.4 - strongSwan negotiation lab
+name: AsadVPN 0.4.0 - strongSwan negotiation lab
 on: workflow_dispatch
 permissions:
   contents: read
@@ -50,7 +50,7 @@ jobs:
           ss=Path('third_party/strongswan/src')
           def edit(p,a,b):
            t=p.read_text();assert t.count(a)==1,(p,a);p.write_text(t.replace(a,b))
-          p=Path('scripts/build-charon.sh');edit(p,'--enable-kernel-wfp --enable-kernel-iph','--enable-des --enable-kernel-iph');edit(p,'--enable-ikev2 --enable-ikev1','--enable-ikev2 --enable-constraints')
+          p=Path('scripts/build-charon.sh');edit(p,'--enable-kernel-wfp --enable-kernel-iph','--enable-des --enable-eap-md5 --enable-kernel-iph');edit(p,'--enable-ikev2 --enable-ikev1','--enable-ikev2 --enable-constraints')
           edit(Path('src/plugin/kernel-wintun/kernel_wintun_capture.c'),'udp.DstPort == 4500','udp.DstPort == 47451')
           p=ss/'libcharon/plugins/vici/vici_dispatcher.c'
           t=p.read_text();i=t.index('static void send_op(');j=t.index('\n}',i);t=t[:t.index('{',i)]+'''{
@@ -128,12 +128,13 @@ jobs:
           using System.Text.Json;
           using System.Net;
           using System.Net.Sockets;
+          using System.Net.NetworkInformation;
           using System.Security.Principal;
           if(!new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator)){Console.WriteLine("Run as administrator in an isolated Windows VM. Enter exits.");Console.ReadLine();return;}
           var logfile=Path.Combine(Path.GetTempPath(),"Asad-"+Guid.NewGuid().ToString("N")+".log");
           var gate=new object();void Log(string s){lock(gate){Console.WriteLine(s);File.AppendAllText(logfile,s+Environment.NewLine);}}
           string Get(JsonElement e,string k,string fallback="")=>e.TryGetProperty(k,out var v)?v.GetString()??fallback:fallback;
-          Console.WriteLine("AsadVPN | strongSwan lab 0.3.4\nShare only this log: "+logfile);
+          Console.WriteLine("AsadVPN | strongSwan lab 0.4.0\nShare only this log: "+logfile);
           try {
             Log("Windows build: "+Environment.OSVersion.Version.Build);
             Console.Write("Encrypted servers.txt path (or drag file here): ");
@@ -181,8 +182,14 @@ jobs:
                 if(DateTime.Now<cert.NotBefore||DateTime.Now>cert.NotAfter){Log("Certificate outside validity period");continue;}
                 Console.WriteLine("Trusted profile certificate SHA256: "+cert.GetCertHashString(HashAlgorithmName.SHA256));
               }else Log("Trust: Windows machine roots copied into this session only");
-              Console.WriteLine("Lab only. Sends selected credentials to the authenticated gateway. Confirm provider and certificate, then type TEST (anything else skips).");
-              if(Console.ReadLine()!="TEST")continue;
+              Console.WriteLine("Trusted providers only. TEST = negotiation; DATA = temporarily route 1.0.0.1/32 and test Cloudflare TLS. Enter skips.");
+              bool eligible=cert!=null&&!ca&&Get(s,"remoteId").Length==0&&Uri.CheckHostName(host)==UriHostNameType.IPv4;
+              if(eligible)Console.WriteLine("MD5 = legacy EAP-MD5 negotiation only, weaker, no MSK. Only if authorized and expected by this pinned provider.");
+              var mode=Console.ReadLine();bool legacy=eligible&&mode=="MD5",dataMode=mode=="DATA";
+              if(!legacy&&!dataMode&&mode!="TEST")continue;
+              Log(legacy?"Legacy EAP-MD5 selected":dataMode?"Single destination TLS test":"Negotiation only");
+              var before=NetworkInterface.GetAllNetworkInterfaces().Select(x=>x.Id).ToHashSet();
+              if(dataMode&&NetworkInterface.GetAllNetworkInterfaces().Any(x=>x.Name.StartsWith("dhc-vpn",StringComparison.OrdinalIgnoreCase))){Log("Existing tunnel adapter; skipping");continue;}
               if(root.GetProperty("expiry").GetInt64()<=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())return;
               try{await Test();}catch(Exception ex){Log("Session stopped: "+ex.GetType().Name+". Check adapter and routes before retrying.");return;}
               async Task Test(){
@@ -209,20 +216,36 @@ jobs:
                   var m=new Packet("load-conn").Start("asad").K("version","2").K("encap","yes").L("remote_addrs",host).L("vips","0.0.0.0");
                   void Proposals(string name,string key){var v=Get(root,key);if(!string.IsNullOrWhiteSpace(v))m.L(name,v.Split(',',StringSplitOptions.TrimEntries|StringSplitOptions.RemoveEmptyEntries));}
                   Proposals("proposals","ikeProposal");
-                  m.Start("local").K("auth","eap-mschapv2").K("id",user).K("eap_id",user).End().Start("remote").K("auth","pubkey").K("id",id);
+                  m.Start("local").K("auth",legacy?"eap-md5":"eap-mschapv2").K("id",user).K("eap_id",user).End().Start("remote").K("auth","pubkey").K("id",id);
                   if(cert!=null)m.BinaryList(ca?"cacerts":"certs",cert.RawData);
-                  m.End().Start("children").Start("probe").L("remote_ts","192.0.2.1/32");Proposals("esp_proposals","espProposal");m.End().End().End();
+                  m.End().Start("children").Start("probe").L("remote_ts",dataMode?"1.0.0.1/32":"192.0.2.1/32");Proposals("esp_proposals","espProposal");m.End().End().End();
                   if(!await Send(m)){Log("Connection definition rejected; check identity, cert and proposals");return;}
                   if(!await Send(new Packet("load-shared").K("type","EAP").K("data",pass).L("owners",user))){Log("Secret registration rejected");return;}
                   Log("Initiating IKEv2 and diagnostic CHILD_SA");
                   bool ok=await Send(new Packet("initiate").K("child","probe").K("timeout","30000"));Log(ok?"Diagnostic CHILD_SA negotiated; internet routing NOT tested":"Negotiation failed or timed out");
+                  if(ok&&dataMode){
+                    try{
+                      await Task.Delay(1800);
+                      var nic=NetworkInterface.GetAllNetworkInterfaces().Single(x=>!before.Contains(x.Id)&&x.Name.StartsWith("dhc-vpn",StringComparison.OrdinalIgnoreCase)&&x.OperationalStatus==OperationalStatus.Up);
+                      var info=nic.GetIPProperties();var ip=info.UnicastAddresses.Select(x=>x.Address).Single(x=>x.AddressFamily==AddressFamily.InterNetwork&&!x.ToString().StartsWith("169.254."));
+                      Log("New tunnel IPv4 address found");
+                      using var tcp=new TcpClient(AddressFamily.InterNetwork);
+                      tcp.Client.SetSocketOption(SocketOptionLevel.IP,(SocketOptionName)31,IPAddress.HostToNetworkOrder(info.GetIPv4Properties()!.Index));
+                      tcp.Client.Bind(new IPEndPoint(ip,0));
+                      using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(12));
+                      await tcp.ConnectAsync(IPAddress.Parse("1.0.0.1"),443,deadline.Token);Log("Adapter-bound TCP connected");
+                      using var tls=new System.Net.Security.SslStream(tcp.GetStream());
+                      await tls.AuthenticateAsClientAsync(new System.Net.Security.SslClientAuthenticationOptions{TargetHost="one.one.one.one"},deadline.Token);
+                      Log("Adapter-bound TLS handshake verified; single destination only");
+                    }catch(SocketException ex){Log("Data socket: "+ex.SocketErrorCode);}catch(Exception ex){Log("Data test incomplete: "+ex.GetType().Name);}
+                  }
                   if(ok)Log(await Send(new Packet("terminate").K("ike","asad").K("timeout","5000"))?"Termination acknowledged":"Termination not confirmed");
                 }finally{
                   try{p.StandardInput.Close();}catch(IOException){}
                   var elapsed=Stopwatch.StartNew();
                   if(!p.WaitForExit(12000))Log("Still waiting for shutdown after 12 seconds");
                   if(!p.WaitForExit(18000)){Log("Forced engine stop; verify network state");p.Kill(true);p.WaitForExit();}
-                  await stderr;Log("Shutdown ms: "+elapsed.ElapsedMilliseconds);Log("Engine exit: "+p.ExitCode);if(p.ExitCode!=0)throw new InvalidOperationException();
+                  await stderr;Log("Shutdown ms: "+elapsed.ElapsedMilliseconds);Log("Engine exit: "+p.ExitCode);if(dataMode){await Task.Delay(1000);if(NetworkInterface.GetAllNetworkInterfaces().Any(x=>!before.Contains(x.Id)&&x.Name.StartsWith("dhc-vpn",StringComparison.OrdinalIgnoreCase))){Log("Tunnel adapter still present; stop and check network");throw new InvalidOperationException();}Log("Probe adapter no longer visible");}if(p.ExitCode!=0)throw new InvalidOperationException();
                 }
               }
             }
@@ -245,7 +268,7 @@ jobs:
           'Diagnostic only. Extract entire folder. Use isolated x64 Windows VM. Admin required. No internet routing or revocation check. Close cleanly. Do not redistribute this lab build.' | Set-Content ../release/READ-ME.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: AsadDiagnostic-0.3.4-x64
+          name: AsadDiagnostic-0.4.0-x64
           path: release/
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
