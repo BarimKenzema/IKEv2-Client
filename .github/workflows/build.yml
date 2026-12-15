@@ -1,4 +1,4 @@
-name: AsadVPN 0.4.2 - strongSwan negotiation lab
+name: AsadVPN 0.4.3 - strongSwan negotiation lab
 on: workflow_dispatch
 permissions:
   contents: read
@@ -95,6 +95,10 @@ jobs:
           for call,tag in [('libcharon_deinit();','charon'),('library_deinit();','library')]:
               edit(p,call,'fprintf(stderr,"ASAD closing '+tag+'\\n"); '+call+' fprintf(stderr,"ASAD closed '+tag+'\\n");')
           p.write_text('#include <stdio.h>\n'+p.read_text())
+          p=ss/'libcharon/daemon.c'
+          for call,tag in [('lib->hosts->flush(lib->hosts);','hosts'),('lib->processor->cancel(lib->processor);','workers'),('lib->plugins->unload(lib->plugins);','plugins')]:
+              edit(p,call,'fprintf(stderr,"ASAD stage '+tag+'\\n"); '+call+' fprintf(stderr,"ASAD done '+tag+'\\n");')
+          p.write_text('#include <stdio.h>\n'+p.read_text())
           PY
           bash scripts/build-charon.sh 2>&1 | tee engine-build.log
           mkdir -p release/engine release/licenses
@@ -132,9 +136,9 @@ jobs:
           using System.Security.Principal;
           if(!new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator)){Console.WriteLine("Run as administrator in an isolated Windows VM. Enter exits.");Console.ReadLine();return;}
           var logfile=Path.Combine(Path.GetTempPath(),"Asad-"+Guid.NewGuid().ToString("N")+".log");
-          var gate=new object();void Log(string s){lock(gate){Console.WriteLine(s);File.AppendAllText(logfile,s+Environment.NewLine);}}
+          var gate=new object();void Log(string s){lock(gate){File.AppendAllText(logfile,s+Environment.NewLine);Console.WriteLine(s);}}
           string Get(JsonElement e,string k,string fallback="")=>e.TryGetProperty(k,out var v)?v.GetString()??fallback:fallback;
-          Console.WriteLine("AsadVPN | strongSwan lab 0.4.2\nShare only this log: "+logfile);
+          Console.WriteLine("AsadVPN | strongSwan lab 0.4.3\nShare only this log: "+logfile);
           try {
             Log("Windows build: "+Environment.OSVersion.Version.Build);
             Console.Write("Encrypted servers.txt path (or drag file here): ");
@@ -191,6 +195,7 @@ jobs:
               if(!legacy&&!dataMode&&mode!="TEST")continue;
               if(full){Console.WriteLine("Close sensitive apps. Type IPV4 to confirm; no kill switch, DNS or IPv6 protection.");if(Console.ReadLine()!="IPV4")continue;}
               Log("Mode: "+mode);
+              if(Quick.Busy()){Log("Another engine process or dhc-vpn adapter remains. Stop and check network before testing.");return;}
               var before=NetworkInterface.GetAllNetworkInterfaces().Select(x=>x.Id).ToHashSet();
               if(dataMode&&NetworkInterface.GetAllNetworkInterfaces().Any(x=>x.Name.StartsWith("dhc-vpn",StringComparison.OrdinalIgnoreCase))){Log("Existing tunnel adapter; skipping");continue;}
               if(root.GetProperty("expiry").GetInt64()<=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())return;
@@ -227,8 +232,9 @@ jobs:
                 psi.Environment.Remove("ASAD_PINNED_SAN");
                 if(omit)psi.Environment["ASAD_PINNED_SAN"]="1";
                 Log(omit?"Pinned leaf: Android certificate identity matching":"Explicit IDr hint retained");
+                using var consoleMode=new Quick();
                 using var p=Process.Start(psi)!;
-                var signals=new[]{"ASAD closing charon","ASAD closed charon","ASAD closing library","ASAD closed library","received AUTHENTICATION_FAILED notify error","no trusted RSA public key","no trusted ECDSA public key","identity mismatch","EAP method EAP_MSCHAPV2 succeeded","kernel-wintun: ready","kernel-wintun-capture: ready","unable to bind socket","failed to load","no proposal chosen","NO_PROPOSAL_CHOSEN","received cert","no trusted","ASAD pinned identity rule active","constraint check failed: certificate does not confirm identity","constraint check failed: peer not authenticated with peer cert","constraint check failed: peer not authenticated by CA","constraint check failed: identity","constraint check failed","server requested EAP_MD5 authentication","requesting EAP_MSCHAPV2 authentication, sending EAP_NAK","EAP method EAP_MD5 succeeded","EAP_IDENTITY","EAP_MSCHAPV2","EAP_TTLS","EAP_TLS","EAP_GTC","EAP_MD5","EAP_PEAP","EAP method","authentication failed","AUTHENTICATION_FAILED","authentication of","no EAP key","no shared key","established between","CHILD_SA","TS_UNACCEPTABLE","virtual IP","retransmit","giving up","failed to install","unable to install","not supported","certificate invalid","signature validation failed","WintunCreateAdapter failed","WinDivertOpen failed"};
+                var signals=new[]{"ASAD stage hosts","ASAD done hosts","ASAD stage workers","ASAD done workers","ASAD stage plugins","ASAD done plugins","ASAD closing charon","ASAD closed charon","ASAD closing library","ASAD closed library","received AUTHENTICATION_FAILED notify error","no trusted RSA public key","no trusted ECDSA public key","identity mismatch","EAP method EAP_MSCHAPV2 succeeded","kernel-wintun: ready","kernel-wintun-capture: ready","unable to bind socket","failed to load","no proposal chosen","NO_PROPOSAL_CHOSEN","received cert","no trusted","ASAD pinned identity rule active","constraint check failed: certificate does not confirm identity","constraint check failed: peer not authenticated with peer cert","constraint check failed: peer not authenticated by CA","constraint check failed: identity","constraint check failed","server requested EAP_MD5 authentication","requesting EAP_MSCHAPV2 authentication, sending EAP_NAK","EAP method EAP_MD5 succeeded","EAP_IDENTITY","EAP_MSCHAPV2","EAP_TTLS","EAP_TLS","EAP_GTC","EAP_MD5","EAP_PEAP","EAP method","authentication failed","AUTHENTICATION_FAILED","authentication of","no EAP key","no shared key","established between","CHILD_SA","TS_UNACCEPTABLE","virtual IP","retransmit","giving up","failed to install","unable to install","not supported","certificate invalid","signature validation failed","WintunCreateAdapter failed","WinDivertOpen failed"};
                 void Classify(string line){foreach(var tag in signals)if(line.Contains(tag,StringComparison.OrdinalIgnoreCase)){Log("Engine marker: "+tag);break;}}
                 var stderr=Task.Run(async()=>{while(await p.StandardError.ReadLineAsync() is string line)Classify(line);});
                 async Task<string> Reply(){while(await p.StandardOutput.ReadLineAsync() is string line){if(line.StartsWith("@ASAD:"))return line;Classify(line);}throw new EndOfStreamException();}
@@ -282,18 +288,51 @@ jobs:
                   }
                   if(ok)Log(await Send(new Packet("terminate").K("ike","asad").K("timeout","5000"))?"Termination acknowledged":"Termination not confirmed");
                 }finally{
-                  try{p.StandardInput.Close();}catch(IOException){}
                   var elapsed=Stopwatch.StartNew();
+                  var drain=Task.Run(async()=>{while(await p.StandardOutput.ReadLineAsync() is string line)Classify(line);});
+                  bool forced=false;
+                  try{p.StandardInput.Close();}catch(IOException){}
                   if(!p.WaitForExit(12000))Log("Still waiting for shutdown after 12 seconds");
-                  if(!p.WaitForExit(18000)){Log("Forced engine stop; verify network state");p.Kill(true);p.WaitForExit();}
-                  await stderr;Log("Shutdown ms: "+elapsed.ElapsedMilliseconds);Log("Engine exit: "+p.ExitCode);if(dataMode){await Task.Delay(1000);if(NetworkInterface.GetAllNetworkInterfaces().Any(x=>!before.Contains(x.Id)&&x.Name.StartsWith("dhc-vpn",StringComparison.OrdinalIgnoreCase))){Log("Tunnel adapter still present; stop and check network");throw new InvalidOperationException();}Log("Probe adapter no longer visible");
-                    if(full){if(!samples.Select(Source).SequenceEqual(original)){Log("Source selections differ after cleanup; check routes");throw new InvalidOperationException();}Log("All three original IPv4 source selections restored");
-                      if(!dnsBefore.SequenceEqual(Audit("After"))){Log("DNS target set changed or audit unavailable; review network before retry");throw new InvalidOperationException();}Log("Active DNS target set matches baseline");}}if(p.ExitCode!=0)throw new InvalidOperationException();
+                  if(!p.WaitForExit(18000)){
+                    forced=true;
+                    try{p.Kill();}catch(InvalidOperationException){}
+                    if(!p.WaitForExit(5000)){Log("Child still running; stop testing");throw new TimeoutException();}
+                    Log("Forced engine stop; verify network state");
+                  }
+                  var readers=Task.WhenAll(stderr,drain);
+                  bool drained=await Task.WhenAny(readers,Task.Delay(3000))==readers&&readers.IsCompletedSuccessfully;
+                  Log("Shutdown ms: "+elapsed.ElapsedMilliseconds);Log("Engine exit: "+p.ExitCode);
+                  if(!drained)Log("Output reader did not finish cleanly");
+                  bool clean=false;
+                  for(int i=0;i<40;i++){
+                    await Task.Delay(300);
+                    if(Quick.Busy())continue;
+                    try{if(full&&!samples.Select(Source).SequenceEqual(original))continue;}catch(SocketException){continue;}
+                    clean=true;break;
+                  }
+                  Log(clean?"No dhc-vpn adapter or charon process visible":"Cleanup incomplete: check adapter, engine and routes");
+                  if(full){
+                    if(clean)Log("All three original IPv4 source selections restored");
+                    bool same=dnsBefore.SequenceEqual(Audit("After"));
+                    Log(same?"Active DNS target set matches baseline":"DNS targets changed or audit unavailable; stop and inspect");
+                    clean&=same;
+                  }
+                  if(!clean||forced||!drained||p.ExitCode!=0)throw new InvalidOperationException();
+                  Log("Session complete. Select another server or press Enter to exit.");
                 }
               }
             }
           }catch(Exception ex){Log("Stopped: "+ex.GetType().Name);}
           finally{Console.WriteLine("Enter to close");Console.ReadLine();}
+          sealed class Quick:IDisposable{
+            [System.Runtime.InteropServices.DllImport("kernel32.dll")]static extern IntPtr GetStdHandle(int n);
+            [System.Runtime.InteropServices.DllImport("kernel32.dll")]static extern bool GetConsoleMode(IntPtr h,out uint mode);
+            [System.Runtime.InteropServices.DllImport("kernel32.dll")]static extern bool SetConsoleMode(IntPtr h,uint mode);
+            readonly IntPtr handle=GetStdHandle(-10);uint old;bool changed;
+            public Quick(){if(GetConsoleMode(handle,out old))changed=SetConsoleMode(handle,(old|128u)&~64u);}
+            public void Dispose(){if(changed)SetConsoleMode(handle,old);}
+            public static bool Busy()=>Process.GetProcessesByName("charon-svc").Length!=0||NetworkInterface.GetAllNetworkInterfaces().Any(x=>x.Name.StartsWith("dhc-vpn",StringComparison.OrdinalIgnoreCase));
+          }
           sealed class Packet:MemoryStream{
             public Packet(string cmd){WriteByte(0);Name(cmd);}
             void Name(string s){var a=Encoding.ASCII.GetBytes(s);WriteByte(checked((byte)a.Length));Write(a);}
@@ -311,7 +350,7 @@ jobs:
           'Diagnostic only. Extract entire folder. Use isolated x64 Windows VM. Admin required. FULL temporarily changes system IPv4 routing. No DNS, IPv6 or revocation protection. Close cleanly. Do not redistribute this lab build.' | Set-Content ../release/READ-ME.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: AsadDiagnostic-0.4.2-x64
+          name: AsadDiagnostic-0.4.3-x64
           path: release/
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
