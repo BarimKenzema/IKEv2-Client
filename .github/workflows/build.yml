@@ -1,0 +1,103 @@
+name: AsadVPN Diagnostic
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build local diagnostic
+        shell: pwsh
+        run: |
+          dotnet new console -n AsadDiagnostic -f net10.0
+          cd AsadDiagnostic
+          @'
+          using System.Diagnostics;
+          using System.Security.Cryptography;
+          using System.Security.Cryptography.X509Certificates;
+          using System.Text;
+          using System.Text.Json;
+          using System.Net;
+          using System.Net.Sockets;
+          var logfile=Path.Combine(Path.GetTempPath(),"Asad-"+Guid.NewGuid().ToString("N")+".log");
+          void Log(string s){Console.WriteLine(s);File.AppendAllText(logfile,s+Environment.NewLine);}
+          string Get(JsonElement e,string k,string fallback="")=>e.TryGetProperty(k,out var v)?v.GetString()??fallback:fallback;
+          Console.WriteLine("AsadVPN | Native IKEv2 diagnostic 0.1\nShare only this log: "+logfile);
+          try {
+            Log("Windows build: "+Environment.OSVersion.Version.Build);
+            Console.Write("Encrypted servers.txt path (or drag file here): ");
+            var b=Convert.FromBase64String(File.ReadAllText(Console.ReadLine()!.Trim().Trim('"')));
+            Console.Write("Generator MASTER_KEY (hidden, without quotes): ");
+            var key=new StringBuilder();
+            while(true){var k=Console.ReadKey(true);if(k.Key==ConsoleKey.Enter)break;if(k.Key==ConsoleKey.Backspace){if(key.Length>0)key.Length--;}else if(!char.IsControl(k.KeyChar))key.Append(k.KeyChar);}
+            Console.WriteLine();
+            byte[] plain=new byte[b.Length-28];
+            using(var aes=new AesGcm(SHA256.HashData(Encoding.UTF8.GetBytes(key.ToString())),16))aes.Decrypt(b.AsSpan(0,12),b.AsSpan(12,plain.Length),b.AsSpan(b.Length-16),plain);
+            key.Clear();using var doc=JsonDocument.Parse(plain);var root=doc.RootElement;
+            if(root.GetProperty("expiry").GetInt64()<=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()){Log("Expired profile; generate a fresh file.");return;}
+            var servers=root.GetProperty("servers");Log("Authenticated profile; servers: "+servers.GetArrayLength());
+            for(int i=0;i<servers.GetArrayLength();i++)Console.WriteLine($"{i+1}. {Get(servers[i],"name",Get(servers[i],"addr"))}");
+            while(true){
+              Console.Write("Server number (Enter exits): ");if(!int.TryParse(Console.ReadLine(),out int n))break;
+              if(n<1||n>servers.GetArrayLength())continue;
+              var s=servers[n-1];var host=Get(s,"addr");var id=Get(s,"remoteId");var pem=Get(s,"caCert");
+              var different=id.Length>0&&!id.Equals(host,StringComparison.OrdinalIgnoreCase);
+              Log($"#{n} gateway={Uri.CheckHostName(host)} separate identity={different} user present={Get(s,"username",Get(root,"username")).Length>0} password present={Get(s,"password",Get(root,"password")).Length>0}");
+              if(pem.Length>0){
+                try{
+                  using var cert=X509Certificate2.CreateFromPem(pem);
+                  var ca=cert.Extensions.OfType<X509BasicConstraintsExtension>().FirstOrDefault();
+                  Log($"Certificate CA={ca?.CertificateAuthority.ToString()??"unspecified"} expires={cert.NotAfter:yyyy-MM-dd} gateway match={cert.MatchesHostname(host)}");
+                  if(Uri.CheckHostName(id)!=UriHostNameType.Unknown)Log("Remote ID name match="+cert.MatchesHostname(id));
+                  using var chain=new X509Chain();chain.ChainPolicy.DisableCertificateDownloads=true;chain.ChainPolicy.RevocationMode=X509RevocationMode.Offline;
+                  Log("Local offline chain (not a live handshake): "+chain.Build(cert));foreach(var st in chain.ChainStatus)Log(st.Status.ToString());
+                }catch(Exception ex){Log("Certificate check failed: "+ex.GetType().Name);}
+                Log("Certificate-specific profile: inspection only. No trust changes.");continue;
+              }
+              if(different||Uri.CheckHostName(host)==UriHostNameType.Unknown||Get(root,"ikeProposal").Length+Get(root,"espProposal").Length>0){Log("Non-default identity, gateway or proposals: inspection only.");continue;}
+              Console.WriteLine("Confirm this is a trusted provider. Test Windows defaults with EAP-MSCHAPv2? Type YES. Enter provider credentials manually in Windows; do not save them.");
+              if(Console.ReadLine()!="YES")continue;
+              var ps="""
+              $ErrorActionPreference='Stop'
+              $name='AsadTest-'+[guid]::NewGuid().ToString('N').Substring(0,10)
+              $made=$false
+              try {
+                $e=New-EapConfiguration -UseWinlogonCredential:$false
+                if($e.EapConfigXmlStream.OuterXml -notmatch '>26<'){throw 'Unexpected EAP'}
+                Add-VpnConnection -Name $name -ServerAddress $env:ASAD_GATEWAY -TunnelType Ikev2 -AuthenticationMethod Eap -EapConfigXmlStream $e.EapConfigXmlStream -EncryptionLevel Required -Force | Out-Null
+                $made=$true
+                "Temporary entry: $name"
+                $start=Get-Date
+                Start-Process "$env:SystemRoot\System32\rasphone.exe" -ArgumentList @('-d',$name) -Wait
+                Start-Sleep 2
+                'Status: '+(Get-VpnConnection -Name $name).ConnectionStatus
+              } catch { 'Stage failure: '+$_.Exception.GetType().Name+' HRESULT='+$_.Exception.HResult }
+              finally {
+                if($made){
+                  if((Get-VpnConnection -Name $name).ConnectionStatus -ne 'Disconnected'){& "$env:SystemRoot\System32\rasdial.exe" $name /disconnect *> $null; Start-Sleep 2}
+                  try {Remove-VpnConnection -Name $name -Force; 'Temporary entry removed'} catch {'Remove manually: '+$name}
+                  try {
+                    Get-WinEvent -FilterHashtable @{LogName='Application';ProviderName='RasClient';StartTime=$start} | Where-Object {$_.ToXml().Contains($name)} | ForEach-Object {
+                      'RasClient event '+$_.Id
+                      if($_.Id -eq 20227){$code=[string]$_.Properties[-1].Value;if($code -match '^\d+$'){'RAS error '+$code}}
+                    }
+                  } catch {'No readable RasClient events'}
+                }
+              }
+              """;
+              var info=new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,@"WindowsPowerShell\v1.0\powershell.exe"),"-NoProfile -NonInteractive -EncodedCommand "+Convert.ToBase64String(Encoding.Unicode.GetBytes(ps))){UseShellExecute=false,RedirectStandardOutput=true};
+              info.Environment["ASAD_GATEWAY"]=host;
+              using var proc=Process.Start(info)!;while(proc.StandardOutput.ReadLine() is string line)Log(line);proc.WaitForExit();Log("PowerShell exit "+proc.ExitCode);
+            }
+          }catch(Exception ex){Log("Stopped: "+ex.GetType().Name+" (check path, key and profile format)");}
+          finally{Console.WriteLine("Enter to close");Console.ReadLine();}
+          '@ | Set-Content Program.cs
+          dotnet publish -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o ../release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AsadDiagnostic-x64
+          path: release/AsadDiagnostic.exe
+          if-no-files-found: error
