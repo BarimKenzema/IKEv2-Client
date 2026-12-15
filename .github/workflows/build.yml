@@ -1,4 +1,4 @@
-name: AsadVPN 0.3.1 - strongSwan negotiation lab
+name: AsadVPN 0.3.2 - strongSwan negotiation lab
 on: workflow_dispatch
 permissions:
   contents: read
@@ -64,6 +64,7 @@ jobs:
               private_vici_dispatcher_t *d = lib->get(lib,"asad-dispatch");
               char *line = malloc(262144);
               if (!d || !line) { free(line); return 3; }
+              connect_(d,1);
               puts("@ASAD:READY"); fflush(stdout);
               while (fgets(line,262144,stdin)) {
                   size_t n = strcspn(line,"\r\n");
@@ -73,6 +74,7 @@ jobs:
                   inbound(d,1,data);
                   chunk_clear(&data);
               }
+              disconnect(d,1);
               free(line); return 0;
           }
           '''+t[i:];i=t.index('this->socket = vici_socket_create');j=t.index('return &this->public;',i);p.write_text('#include <library.h>\n#include <stdio.h>\n'+t[:i]+'''lib->set(lib,"asad-dispatch",this);
@@ -117,7 +119,7 @@ jobs:
           var logfile=Path.Combine(Path.GetTempPath(),"Asad-"+Guid.NewGuid().ToString("N")+".log");
           var gate=new object();void Log(string s){lock(gate){Console.WriteLine(s);File.AppendAllText(logfile,s+Environment.NewLine);}}
           string Get(JsonElement e,string k,string fallback="")=>e.TryGetProperty(k,out var v)?v.GetString()??fallback:fallback;
-          Console.WriteLine("AsadVPN | strongSwan lab 0.3.1\nShare only this log: "+logfile);
+          Console.WriteLine("AsadVPN | strongSwan lab 0.3.2\nShare only this log: "+logfile);
           try {
             Log("Windows build: "+Environment.OSVersion.Version.Build);
             Console.Write("Encrypted servers.txt path (or drag file here): ");
@@ -222,7 +224,7 @@ jobs:
           'Diagnostic only. Extract entire folder. Use isolated x64 Windows VM. Admin required. No internet routing or revocation check. Close cleanly. Do not redistribute this lab build.' | Set-Content ../release/READ-ME.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: AsadDiagnostic-0.3.1-x64
+          name: AsadDiagnostic-0.3.2-x64
           path: release/
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
