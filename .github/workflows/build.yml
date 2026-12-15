@@ -1,4 +1,4 @@
-name: AsadVPN 0.3.3 - strongSwan negotiation lab
+name: AsadVPN 0.3.4 - strongSwan negotiation lab
 on: workflow_dispatch
 permissions:
   contents: read
@@ -81,11 +81,16 @@ jobs:
               lib->set(lib,"asad-console",(void*)asad_console);
               '''+t[j:]);p=ss/'charon-svc/charon-svc.c';t=p.read_text();i=t.index('if (WaitForSingleObjectEx',t.index('static int console_wait()'));j=t.index('\n}',i);p.write_text(t[:i]+'''int (*run)(void) = (int (*)(void))lib->get(lib,"asad-console");
               return run ? run() : 4;'''+t[j:])
-          # Preserve the strict configured identity; omit only the optional outgoing IDr hint.
-          p=ss/'libcharon/sa/ikev2/tasks/ike_auth.c'
-          t=p.read_text();i=t.index('id_payload = id_payload_create_from_identification(',t.index('/* add (optional) IDr */'));j=t.index(';',t.index('message->add_payload(',i))+1
-          assert 'PLV2_ID_RESPONDER' in t[i:j] and 'set_other_id' not in t[i:j]
-          p.write_text('#include <stdlib.h>\n'+t[:i]+'if (!getenv("ASAD_NO_IDR")) {\n'+t[i:j]+'\n}'+t[j:])
+          # Android identity matching only for the single pinned-leaf probe.
+          p=ss/'libcharon/plugins/vici/vici_config.c'
+          anchor='peer_cfg->add_auth_cfg(peer_cfg, auth->cfg, FALSE);'
+          edit(p,anchor,"""if (getenv("ASAD_PINNED_SAN") && auth->cfg->get(auth->cfg, AUTH_RULE_SUBJECT_CERT))
+                  {
+                      auth->cfg->add(auth->cfg, AUTH_RULE_IDENTITY_LOOSE, TRUE);
+                      DBG1(DBG_CFG, "ASAD pinned identity rule active");
+                  }
+                  """+anchor)
+          p.write_text('#include <stdlib.h>\n'+p.read_text())
           p=ss/'charon-svc/charon-svc.c'
           for call,tag in [('libcharon_deinit();','charon'),('library_deinit();','library')]:
               edit(p,call,'fprintf(stderr,"ASAD closing '+tag+'\\n"); '+call+' fprintf(stderr,"ASAD closed '+tag+'\\n");')
@@ -128,7 +133,7 @@ jobs:
           var logfile=Path.Combine(Path.GetTempPath(),"Asad-"+Guid.NewGuid().ToString("N")+".log");
           var gate=new object();void Log(string s){lock(gate){Console.WriteLine(s);File.AppendAllText(logfile,s+Environment.NewLine);}}
           string Get(JsonElement e,string k,string fallback="")=>e.TryGetProperty(k,out var v)?v.GetString()??fallback:fallback;
-          Console.WriteLine("AsadVPN | strongSwan lab 0.3.3\nShare only this log: "+logfile);
+          Console.WriteLine("AsadVPN | strongSwan lab 0.3.4\nShare only this log: "+logfile);
           try {
             Log("Windows build: "+Environment.OSVersion.Version.Build);
             Console.Write("Encrypted servers.txt path (or drag file here): ");
@@ -185,11 +190,12 @@ jobs:
                 var psi=new ProcessStartInfo(Path.Combine(dir,"charon-svc.exe")){WorkingDirectory=dir,UseShellExecute=false,RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true,StandardInputEncoding=new UTF8Encoding(false)};
                 psi.Environment["STRONGSWAN_CONF"]="strongswan.conf";
                 bool omit=cert!=null&&!ca&&Get(s,"remoteId").Length==0;
-                psi.Environment.Remove("ASAD_NO_IDR");
-                if(omit)psi.Environment["ASAD_NO_IDR"]="1";
-                Log(omit?"Optional IDr omitted; strict expected identity retained":"Explicit IDr hint retained");
+                if(omit && !cert!.MatchesHostname(host,false,false)){Log("Pinned certificate SAN does not match gateway; test stopped");return;}
+                psi.Environment.Remove("ASAD_PINNED_SAN");
+                if(omit)psi.Environment["ASAD_PINNED_SAN"]="1";
+                Log(omit?"Pinned leaf: Android certificate identity matching":"Explicit IDr hint retained");
                 using var p=Process.Start(psi)!;
-                var signals=new[]{"ASAD closing charon","ASAD closed charon","ASAD closing library","ASAD closed library","received AUTHENTICATION_FAILED notify error","no trusted RSA public key","no trusted ECDSA public key","identity mismatch","EAP method EAP_MSCHAPV2 succeeded","kernel-wintun: ready","kernel-wintun-capture: ready","unable to bind socket","failed to load","no proposal chosen","NO_PROPOSAL_CHOSEN","received cert","no trusted","constraint check failed","EAP_IDENTITY","EAP_MSCHAPV2","EAP_TTLS","EAP_TLS","EAP_GTC","EAP_MD5","EAP_PEAP","EAP method","authentication failed","AUTHENTICATION_FAILED","authentication of","no EAP key","no shared key","established between","CHILD_SA","TS_UNACCEPTABLE","virtual IP","retransmit","giving up","failed to install","unable to install","not supported","certificate invalid","signature validation failed","WintunCreateAdapter failed","WinDivertOpen failed"};
+                var signals=new[]{"ASAD closing charon","ASAD closed charon","ASAD closing library","ASAD closed library","received AUTHENTICATION_FAILED notify error","no trusted RSA public key","no trusted ECDSA public key","identity mismatch","EAP method EAP_MSCHAPV2 succeeded","kernel-wintun: ready","kernel-wintun-capture: ready","unable to bind socket","failed to load","no proposal chosen","NO_PROPOSAL_CHOSEN","received cert","no trusted","ASAD pinned identity rule active","constraint check failed: certificate does not confirm identity","constraint check failed: peer not authenticated with peer cert","constraint check failed: peer not authenticated by CA","constraint check failed: identity","constraint check failed","EAP_IDENTITY","EAP_MSCHAPV2","EAP_TTLS","EAP_TLS","EAP_GTC","EAP_MD5","EAP_PEAP","EAP method","authentication failed","AUTHENTICATION_FAILED","authentication of","no EAP key","no shared key","established between","CHILD_SA","TS_UNACCEPTABLE","virtual IP","retransmit","giving up","failed to install","unable to install","not supported","certificate invalid","signature validation failed","WintunCreateAdapter failed","WinDivertOpen failed"};
                 void Classify(string line){foreach(var tag in signals)if(line.Contains(tag,StringComparison.OrdinalIgnoreCase)){Log("Engine marker: "+tag);break;}}
                 var stderr=Task.Run(async()=>{while(await p.StandardError.ReadLineAsync() is string line)Classify(line);});
                 async Task<string> Reply(){while(await p.StandardOutput.ReadLineAsync() is string line){if(line.StartsWith("@ASAD:"))return line;Classify(line);}throw new EndOfStreamException();}
@@ -239,7 +245,7 @@ jobs:
           'Diagnostic only. Extract entire folder. Use isolated x64 Windows VM. Admin required. No internet routing or revocation check. Close cleanly. Do not redistribute this lab build.' | Set-Content ../release/READ-ME.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: AsadDiagnostic-0.3.3-x64
+          name: AsadDiagnostic-0.3.4-x64
           path: release/
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
