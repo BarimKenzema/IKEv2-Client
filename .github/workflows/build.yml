@@ -25,18 +25,33 @@ jobs:
           var logfile=Path.Combine(Path.GetTempPath(),"Asad-"+Guid.NewGuid().ToString("N")+".log");
           void Log(string s){Console.WriteLine(s);File.AppendAllText(logfile,s+Environment.NewLine);}
           string Get(JsonElement e,string k,string fallback="")=>e.TryGetProperty(k,out var v)?v.GetString()??fallback:fallback;
-          Console.WriteLine("AsadVPN | Native IKEv2 diagnostic 0.1\nShare only this log: "+logfile);
+          Console.WriteLine("AsadVPN | Native IKEv2 diagnostic 0.2\nShare only this log: "+logfile);
           try {
             Log("Windows build: "+Environment.OSVersion.Version.Build);
             Console.Write("Encrypted servers.txt path (or drag file here): ");
             var b=Convert.FromBase64String(File.ReadAllText(Console.ReadLine()!.Trim().Trim('"')));
-            Console.Write("Generator MASTER_KEY (hidden, without quotes): ");
-            var key=new StringBuilder();
-            while(true){var k=Console.ReadKey(true);if(k.Key==ConsoleKey.Enter)break;if(k.Key==ConsoleKey.Backspace){if(key.Length>0)key.Length--;}else if(!char.IsControl(k.KeyChar))key.Append(k.KeyChar);}
-            Console.WriteLine();
+            if(b.Length<28)throw new FormatException();
             byte[] plain=new byte[b.Length-28];
-            using(var aes=new AesGcm(SHA256.HashData(Encoding.UTF8.GetBytes(key.ToString())),16))aes.Decrypt(b.AsSpan(0,12),b.AsSpan(12,plain.Length),b.AsSpan(b.Length-16),plain);
-            key.Clear();using var doc=JsonDocument.Parse(plain);var root=doc.RootElement;
+            while(true){
+              Console.Write("Drag a text file containing ONLY the master key here, or type H for hidden input (Enter exits): ");
+              var path=Console.ReadLine()?.Trim().Trim('"');
+              if(string.IsNullOrEmpty(path))return;
+              string secret;
+              if(path.Equals("H",StringComparison.OrdinalIgnoreCase)){
+                Console.Write("Key (hidden; character count shown after Enter): ");
+                var key=new StringBuilder();
+                while(true){var k=Console.ReadKey(true);if(k.Key==ConsoleKey.Enter)break;if(k.Key==ConsoleKey.Backspace){if(key.Length>0)key.Length--;}else if(!char.IsControl(k.KeyChar))key.Append(k.KeyChar);}
+                Console.WriteLine();secret=key.ToString();key.Clear();
+              }else{
+                try{secret=File.ReadAllText(path).TrimEnd('\r','\n');}
+                catch(Exception){Console.WriteLine("Cannot read key file. Try again.");continue;}
+              }
+              if(secret.Length==0||secret.Contains('\n')||secret.Contains('\r')){Console.WriteLine("Expected one nonempty line.");continue;}
+              Console.WriteLine($"Received {secret.Length} characters.");
+              try{using var aes=new AesGcm(SHA256.HashData(Encoding.UTF8.GetBytes(secret)),16);aes.Decrypt(b.AsSpan(0,12),b.AsSpan(12,plain.Length),b.AsSpan(b.Length-16),plain);break;}
+              catch(AuthenticationTagMismatchException){Console.WriteLine("Authentication failed. Check the key, spaces, and profile. Retry or press Enter to exit.");}
+            }
+            using var doc=JsonDocument.Parse(plain);var root=doc.RootElement;
             if(root.GetProperty("expiry").GetInt64()<=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()){Log("Expired profile; generate a fresh file.");return;}
             var servers=root.GetProperty("servers");Log("Authenticated profile; servers: "+servers.GetArrayLength());
             for(int i=0;i<servers.GetArrayLength();i++)Console.WriteLine($"{i+1}. {Get(servers[i],"name",Get(servers[i],"addr"))}");
