@@ -1,0 +1,837 @@
+name: AsadVPN 1.0 RC2.1 - Windows x64
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: dhc-labs/dhc-vpn-client
+          ref: 2fe81ca2180548a1321980f27e7410cbc02eac10
+          persist-credentials: false
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: >-
+            git base-devel mingw-w64-x86_64-toolchain mingw-w64-x86_64-pkgconf
+            mingw-w64-x86_64-openssl mingw-w64-x86_64-gmp autoconf automake
+            libtool bison flex gperf gettext-devel unzip python patch
+      - name: Pin MinGW OpenSSL 3.6.5 for strongSwan 6.0.6
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          pkg=mingw-w64-x86_64-openssl-3.6.5-1-any.pkg.tar.zst
+          curl -fLsS --retry 3 "https://repo.msys2.org/mingw/mingw64/$pkg" -o "$pkg"
+          echo "389d1af21e99223d9e2cd32d4c073131b276da85be7636bd8d23571f6938864f  $pkg" | sha256sum -c -
+          pacman -U --noconfirm "./$pkg"
+          /mingw64/bin/openssl.exe version
+          test "$(pkg-config --modversion openssl)" = 3.6.5
+          printf '#include <openssl/opensslv.h>\n#if OPENSSL_VERSION_MAJOR != 3\n#error Unexpected OpenSSL headers\n#endif\n' | gcc -x c -E - >/dev/null
+      - name: Fetch and verify upstream inputs
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          git config --global core.autocrlf false
+          sed -i 's/\r$//' scripts/*.sh patches/*.patch
+          sed -i '/unzip -q -o wintun.zip/i echo "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51  $tmp" | sha256sum -c -' scripts/fetch-deps.sh
+          sed -i '/unzip -q -o windivert.zip/i echo "63cb41763bb4b20f600b6de04e991a9c2be73279e317d4d82f237b150c5f3f15  $tmp" | sha256sum -c -' scripts/fetch-deps.sh
+          bash scripts/fetch-deps.sh
+          test "$(git -C third_party/strongswan rev-parse HEAD)" = 4d709df8b25fcf3cacb55cb4f28ab81014829ab1
+      - name: Private stdin VICI transport and diagnostic backend
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          from pathlib import Path
+          ss=Path('third_party/strongswan/src')
+          def edit(p,a,b):
+           t=p.read_text();assert t.count(a)==1,(p,a);p.write_text(t.replace(a,b))
+          p=Path('scripts/build-charon.sh');edit(p,'--enable-kernel-wfp --enable-kernel-iph','--enable-des --enable-eap-md5 --enable-kernel-iph');edit(p,'--enable-ikev2 --enable-ikev1','--enable-ikev2 --enable-constraints')
+          edit(Path('src/plugin/kernel-wintun/kernel_wintun_capture.c'),'udp.DstPort == 4500','udp.DstPort == 47451')
+          p=ss/'libcharon/plugins/vici/vici_dispatcher.c'
+          t=p.read_text();i=t.index('static void send_op(');j=t.index('\n}',i);t=t[:t.index('{',i)]+'''{
+              if (op == VICI_CMD_RESPONSE && message) {
+                  char *ok = message->get_str(message, "no", "success");
+                  puts(streq(ok, "yes") ? "@ASAD:OK" : "@ASAD:NO");
+              } else { puts("@ASAD:NO"); }
+              fflush(stdout);'''+t[j:];i=t.index('vici_dispatcher_t *vici_dispatcher_create(');t=t[:i]+r'''
+          static int asad_console(void)
+          {
+              private_vici_dispatcher_t *d = lib->get(lib,"asad-dispatch");
+              char *line = malloc(262144);
+              if (!d || !line) { free(line); return 3; }
+              connect_(d,1);
+              puts("@ASAD:READY"); fflush(stdout);
+              while (fgets(line,262144,stdin)) {
+                  size_t n = strcspn(line,"\r\n");
+                  if (!n || n%2 || n>262140) { break; }
+                  chunk_t data = chunk_from_hex(chunk_create((uint8_t*)line,n),NULL);
+                  memwipe(line,n);
+                  inbound(d,1,data);
+                  chunk_clear(&data);
+              }
+              disconnect(d,1);
+              free(line); return 0;
+          }
+          '''+t[i:];i=t.index('this->socket = vici_socket_create');j=t.index('return &this->public;',i);p.write_text('#include <library.h>\n#include <stdio.h>\n'+t[:i]+'''lib->set(lib,"asad-dispatch",this);
+              lib->set(lib,"asad-console",(void*)asad_console);
+              '''+t[j:]);p=ss/'charon-svc/charon-svc.c';t=p.read_text();i=t.index('if (WaitForSingleObjectEx',t.index('static int console_wait()'));j=t.index('\n}',i);p.write_text(t[:i]+'''int (*run)(void) = (int (*)(void))lib->get(lib,"asad-console");
+              return run ? run() : 4;'''+t[j:])
+          # Android identity matching only for the single pinned-leaf probe.
+          p=ss/'libcharon/plugins/vici/vici_config.c'
+          anchor='peer_cfg->add_auth_cfg(peer_cfg, auth->cfg, FALSE);'
+          edit(p,anchor,"""if (getenv("ASAD_PINNED_SAN") && auth->cfg->get(auth->cfg, AUTH_RULE_SUBJECT_CERT))
+                  {
+                      auth->cfg->add(auth->cfg, AUTH_RULE_IDENTITY_LOOSE, TRUE);
+                      DBG1(DBG_CFG, "ASAD pinned identity rule active");
+                  }
+                  """+anchor)
+          p.write_text('#include <stdlib.h>\n'+p.read_text())
+          p=ss/'charon-svc/charon-svc.c'
+          for call,tag in [('libcharon_deinit();','charon'),('library_deinit();','library')]:
+              edit(p,call,'fprintf(stderr,"ASAD closing '+tag+'\\n"); '+call+' fprintf(stderr,"ASAD closed '+tag+'\\n");')
+          p.write_text('#include <stdio.h>\n'+p.read_text())
+          p=ss/'libcharon/daemon.c'
+          for call,tag in [('lib->hosts->flush(lib->hosts);','hosts'),('lib->processor->cancel(lib->processor);','workers'),('lib->plugins->unload(lib->plugins);','plugins')]:
+              edit(p,call,'fprintf(stderr,"ASAD stage '+tag+'\\n"); '+call+' fprintf(stderr,"ASAD done '+tag+'\\n");')
+          p.write_text('#include <stdio.h>\n'+p.read_text())
+          # Proxy needs a low-priority default route for explicitly interface-bound sockets.
+          p=ss/'libcharon/plugins/kernel_iph/kernel_iph_net.c'
+          edit(p,'.Metric = 10,','.Metric = (prefixlen == 0 && getenv("ASAD_PROXY")) ? 9000 : 10,')
+          edit(p,'#include <iphlpapi.h>','#include <iphlpapi.h>\n#include <stdlib.h>')
+          p=ss/'charon-svc/charon-svc.c'
+          edit(p,'if (SetConsoleCtrlHandler(console_handler, TRUE))','if (SetConsoleCtrlHandler(console_handler, TRUE) || GetFileType(GetStdHandle(STD_INPUT_HANDLE)) == FILE_TYPE_PIPE)')
+          PY
+          bash scripts/build-charon.sh 2>&1 | tee engine-build.log
+          mkdir -p release/engine release/licenses
+          cp -r build/charon-install/bin/. release/engine/
+          for f in charon-svc.exe libcrypto-3-x64.dll wintun.dll WinDivert.dll WinDivert64.sys; do test -s "release/engine/$f"; done
+          echo "8da085332782708d8767bcace5327a6ec7283c17cfb85e40b03cd2323a90ddc2  release/engine/WinDivert64.sys" | sha256sum -c -
+          cp LICENSE release/licenses/dhc.txt
+          cp third_party/strongswan/COPYING release/licenses/strongSwan.txt
+          find third_party/wintun third_party/windivert -iname '*license*' -type f | while read -r f; do cp "$f" "release/licenses/$(basename "$(dirname "$f")")-$(basename "$f")"; done
+          cat >release/engine/strongswan.conf <<'CONF'
+          charon-svc {
+            port = 47450
+            port_nat_t = 47451
+            stderr {
+              default = 1
+            }
+          }
+          CONF
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build desktop and native session guard
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          mkdir desktop | Out-Null
+          Set-Location desktop
+          @'
+          #define _WIN32_WINNT 0x0A00
+          #include <winsock2.h>
+          #include <windows.h>
+          #include <initguid.h>
+          #include <fwpmu.h>
+          #pragma comment(lib,"fwpuclnt.lib")
+          #pragma comment(lib,"uuid.lib")
+          static DWORD block(HANDLE h, const GUID& layer, FWPM_FILTER_CONDITION0* c, unsigned n){
+           FWPM_FILTER0 f={};f.displayData.name=(wchar_t*)L"AsadVPN active tunnel guard";f.layerKey=layer;f.subLayerKey=FWPM_SUBLAYER_UNIVERSAL;f.action.type=FWP_ACTION_BLOCK;f.numFilterConditions=n;f.filterCondition=c;f.weight.type=FWP_EMPTY;return FwpmFilterAdd0(h,&f,NULL,NULL);
+          }
+          extern "C" __declspec(dllexport) DWORD Guard(UINT32 local,HANDLE* out){
+           *out=NULL;HANDLE h=NULL;FWPM_SESSION0 session={};session.flags=FWPM_SESSION_FLAG_DYNAMIC;
+           DWORD r=FwpmEngineOpen0(NULL,RPC_C_AUTHN_WINNT,NULL,&session,&h);if(r)return r;
+           FWPM_FILTER_CONDITION0 c[2]={};c[0].fieldKey=FWPM_CONDITION_IP_REMOTE_PORT;c[0].matchType=FWP_MATCH_EQUAL;c[0].conditionValue.type=FWP_UINT16;c[0].conditionValue.uint16=53;
+           c[1].fieldKey=FWPM_CONDITION_IP_LOCAL_ADDRESS;c[1].matchType=FWP_MATCH_NOT_EQUAL;c[1].conditionValue.type=FWP_UINT32;c[1].conditionValue.uint32=local;
+           r=block(h,FWPM_LAYER_OUTBOUND_TRANSPORT_V4,c,2);
+           if(!r)r=block(h,FWPM_LAYER_OUTBOUND_TRANSPORT_V6,c,1);
+           FWP_V6_ADDR_AND_MASK mask={};mask.addr[0]=0x20;mask.prefixLength=3;
+           c[0].fieldKey=FWPM_CONDITION_IP_REMOTE_ADDRESS;c[0].conditionValue.type=FWP_V6_ADDR_MASK;c[0].conditionValue.v6AddrMask=&mask;
+           if(!r)r=block(h,FWPM_LAYER_OUTBOUND_TRANSPORT_V6,c,1);
+           if(r)FwpmEngineClose0(h);else *out=h;return r;
+          }
+          '@ | Set-Content -Encoding utf8NoBOM Guard.cpp
+          @'
+          <Project Sdk="Microsoft.NET.Sdk">
+          <PropertyGroup>
+          <TargetFramework>net10.0-windows</TargetFramework><UseWindowsForms>true</UseWindowsForms><EnableWindowsTargeting>true</EnableWindowsTargeting><OutputType>WinExe</OutputType><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><ApplicationIcon>lion.ico</ApplicationIcon><Version>1.0.0-rc.2.1</Version><ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+          </PropertyGroup></Project>
+          '@ | Set-Content -Encoding utf8NoBOM AsadVPN.csproj
+          @'
+          using System.Diagnostics;
+          using System.Security.Cryptography;
+          using System.Security.Cryptography.X509Certificates;
+          using System.Text;
+          using System.Text.Json;
+          using System.Net;
+          using System.Net.Sockets;
+          using System.Net.NetworkInformation;
+          using System.Security.Principal;
+          using System.Runtime.InteropServices;
+          using System.Text.Json.Nodes;
+          using System.Net.Http;
+          using System.Drawing.Drawing2D;
+          using System.Globalization;
+          using System.Text.RegularExpressions;
+          class Pref
+          {
+              public bool Warned { get; set; }
+              public bool Fa { get; set; }
+              public int Theme { get; set; }
+              public bool Proxy { get; set; }
+              public bool Auto { get; set; } = true;
+              public string Selected { get; set; } = ""; public DateTime Sync { get; set; }
+              public string Key { get; set; } = ""; public string Profile { get; set; } = "";
+              public long Used { get; set; }
+              public HashSet<string> Legacy { get; set; } = new(); public HashSet<string> Standard { get; set; } = new();
+          }
+          sealed class Window : Form
+          {
+              static readonly string folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AsadVPN");
+              static readonly string file = Path.Combine(folder, "state.dat"), logfile = Path.Combine(folder, "session.log");
+              static readonly object gate = new(); static void Log(string s) { try { lock (gate) File.AppendAllText(logfile, $"{DateTime.Now:HH:mm:ss} {s}\n"); } catch { } }
+              [STAThread]
+              static int Main(string[] args)
+              {
+                  ApplicationConfiguration.Initialize();
+                  if (args.Contains("--self-test")) { var key = RandomNumberGenerator.GetBytes(32); var raw = "{\"expiry\":1893456000000,\"servers\":[{\"addr\":\"example.org\"}]}"; var bytes = new byte[28 + raw.Length]; using var aes = new AesGcm(key, 16); aes.Encrypt(bytes.AsSpan(0, 12), Encoding.UTF8.GetBytes(raw), bytes.AsSpan(12, raw.Length), bytes.AsSpan(12 + raw.Length)); var r = Decode(Convert.ToBase64String(bytes), key); if (r.GetProperty("servers").GetArrayLength() != 1) return 1; bytes[^1] ^= 1; try { Decode(Convert.ToBase64String(bytes), key); return 2; } catch (CryptographicException) { } using var smoke = new Window(true); smoke.CreateControl(); return smoke.Controls.Count < 10 ? 3 : 0; }
+                  if (!new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator)) { try { Process.Start(new ProcessStartInfo(Environment.ProcessPath!) { Verb = "runas", UseShellExecute = true }); } catch { } return 0; }
+                  using var mutex = new Mutex(true, @"Local\AsadVPNDesktopV1", out bool first); if (!first) { MessageBox.Show("AsadVPN is already running. Check the system tray."); return 0; }
+                  Directory.CreateDirectory(folder); if (File.Exists(logfile) && new FileInfo(logfile).Length > 1500000) File.Move(logfile, logfile + ".old", true);
+                  Application.Run(new Window()); return 0;
+              }
+              string[][] themes = [["#0F1B1E", "#00D4AA", "#16282C", "#FFFFFF", "#9FB0AE", "#00DD88", "#FF5555", "#00D4AA", "#FFCC00"], ["#0A0E27", "#4285F4", "#131A3A", "#FFFFFF", "#9AA5C8", "#34D399", "#FF6666", "#4285F4", "#FFCC00"], ["#1A0F2E", "#BB86FC", "#2A1A4A", "#FFFFFF", "#B9A8D6", "#34D399", "#FF6E6E", "#BB86FC", "#FFCC00"], ["#000000", "#00FF88", "#1A1A1A", "#FFFFFF", "#999999", "#00FF88", "#FF4444", "#00FF88", "#FFCC00"], ["#0D1F14", "#4CAF50", "#16301F", "#FFFFFF", "#A0C4A8", "#66E28A", "#FF6666", "#4CAF50", "#FFD54F"], ["#FAFAFA", "#0077CC", "#E3F2FD", "#1A1A1A", "#55606B", "#0A8A55", "#CC2222", "#0077CC", "#B36B00"], ["#F5EDE0", "#C17A32", "#EAD9BE", "#2B2116", "#6B5D4A", "#2E7D32", "#B33A3A", "#C17A32", "#9C5A00"], ["#E8F4FD", "#0288D1", "#C5E7F9", "#0D2B3D", "#4A6B7A", "#0A7A50", "#C23636", "#0288D1", "#9C6B00"], ["#E6F7F0", "#00A876", "#C2ECDC", "#0D2B1E", "#4A7A63", "#00794D", "#C23636", "#00A876", "#9C6B00"], ["#FBEAEF", "#D6336C", "#F5D0DC", "#3A0D1A", "#7A4A58", "#0A7A50", "#C23636", "#D6336C", "#9C4A6B"]];
+              Pref settings = new(); JsonElement root; bool ready, busy, online, leaving, switchNext, refreshing, blocked, cleanExit, seen, rejected; int current; long rx, tx, usedStart; DateTime start, attempt; CancellationTokenSource? request;
+              readonly NotifyIcon tray = new(); readonly ContextMenuStrip menu = new(); readonly System.Windows.Forms.Timer clock = new() { Interval = 1000 };
+              Button big = new(), next = new(), lang = new(), support = new(), theme = new(), gift = new(), import = new(), sync = new(), tun = new(), proxy = new(); Label title = new(), sub = new(), status = new(), detail = new(), remain = new(), stats = new(), last = new(), hint = new(); ComboBox server = new(); ToolStripMenuItem reconnect = new(); List<string> names = new(); string message = ""; int[] ranked = [];
+              string L(string en, string fa) => settings.Fa ? fa : en;
+              string Get(JsonElement e, string k, string fallback = "") => e.TryGetProperty(k, out var v) ? v.GetString() ?? fallback : fallback;
+              long Num(string k) => ready && root.TryGetProperty(k, out var x) && x.TryGetInt64(out var n) ? n : 0;
+              bool Expired => !ready || Num("expiry") <= DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() || (Num("dataLimitBytes") > 0 && settings.Used >= Num("dataLimitBytes"));
+              static JsonElement Decode(string contents, byte[] key) { var b = Convert.FromBase64String(contents.Trim()); if (b.Length < 29 || b.Length > 8000000) throw new InvalidDataException(); var plain = new byte[b.Length - 28]; using var aes = new AesGcm(key, 16); aes.Decrypt(b.AsSpan(0, 12), b.AsSpan(12, plain.Length), b.AsSpan(b.Length - 16), plain); try { var r = JsonSerializer.Deserialize<JsonElement>(plain); if (r.GetProperty("servers").GetArrayLength() is < 1 or > 3000) throw new InvalidDataException(); foreach (var s in r.GetProperty("servers").EnumerateArray()) { if (string.IsNullOrWhiteSpace(s.GetProperty("addr").GetString())) throw new InvalidDataException(); } return r; } finally { CryptographicOperations.ZeroMemory(plain); } }
+              void Save() { try { var b = ProtectedData.Protect(JsonSerializer.SerializeToUtf8Bytes(settings), null, DataProtectionScope.CurrentUser); File.WriteAllBytes(file + ".tmp", b); File.Move(file + ".tmp", file, true); } catch { Log("Save failed"); message = L("Could not save preferences", "ذخیره نشد"); } }
+              void LoadProfile(JsonElement r) { _ = DateTimeOffset.FromUnixTimeMilliseconds(r.GetProperty("expiry").GetInt64()); var list = r.GetProperty("servers").EnumerateArray().Select((s, i) => $"{i + 1}. {Get(s, "name", Get(s, "addr"))}").ToList(); root = r; ready = true; names = list; ranked = []; server.Items.Clear(); server.Items.Add(L("Auto (fastest)", "خودکار (سریع‌ترین)")); server.Items.AddRange(names.Cast<object>().ToArray()); server.SelectedIndex = Math.Max(0, server.FindStringExact(settings.Selected)); }
+              void Import() { using var picker = new OpenFileDialog { Title = L("Select encrypted servers.txt", "انتخاب فایل رمزگذاری شده") }; if (picker.ShowDialog(this) != DialogResult.OK) return; try { var enc = File.ReadAllText(picker.FileName); byte[] key = settings.Key == "" ? [] : Convert.FromBase64String(settings.Key); JsonElement r = default; if (key.Length == 32) try { r = Decode(enc, key); } catch { } if (r.ValueKind == JsonValueKind.Undefined) { picker.Title = L("Select your one-line key.txt", "فایل کلید را انتخاب کنید"); picker.FileName = ""; if (picker.ShowDialog(this) != DialogResult.OK) return; key = SHA256.HashData(Encoding.UTF8.GetBytes(File.ReadAllText(picker.FileName).TrimEnd('\r', '\n'))); r = Decode(enc, key); } var same = ready && Get(r, "id") != "" && Get(r, "id") == Get(root, "id"); LoadProfile(r); settings.Used = Math.Max(same ? settings.Used : 0, Num("usedBytes")); settings.Key = Convert.ToBase64String(key); settings.Profile = r.GetRawText(); settings.Sync = DateTime.UtcNow; message = L("Imported • ", "وارد شد • ") + names.Count; Save(); } catch { message = L("Check the encrypted file and key", "فایل و کلید را بررسی کنید"); } PaintUI(); }
+              async Task UpdateList(bool manual) { if (searching || !ready || busy || refreshing || Expired) return; attempt = DateTime.UtcNow; refreshing = true; PaintUI(); try { if (!Uri.TryCreate(Get(root, "updateUrl"), UriKind.Absolute, out var url) || url.Scheme != "https" || url.UserInfo != "") throw new InvalidDataException(); using var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false }) { Timeout = TimeSpan.FromSeconds(18), MaxResponseContentBufferSize = 11000000 }; http.DefaultRequestHeaders.UserAgent.ParseAdd("AsadVPN/1.0"); var text = await http.GetStringAsync(url); var r = Decode(text, Convert.FromBase64String(settings.Key)); var m = JsonNode.Parse(r.GetRawText())!.AsObject(); foreach (var k in new[] { "id", "expiry", "updateUrl", "dataLimitBytes", "usedBytes" }) { m.Remove(k); if (root.TryGetProperty(k, out var v)) m[k] = JsonNode.Parse(v.GetRawText()); } LoadProfile(JsonSerializer.SerializeToElement(m)); settings.Profile = root.GetRawText(); settings.Sync = DateTime.UtcNow; Save(); message = L("Servers updated", "سرورها به‌روز شدند"); } catch (Exception ex) { Log("Update: " + ex.GetType().Name); if (manual) message = L("Update failed • kept current list", "به‌روزرسانی ناموفق"); } finally { refreshing = false; PaintUI(); } }
+              public Window(bool smoke = false)
+              {
+                  Text = "AsadVPN   ·   1.0 RC2.1"; Icon = Icon.ExtractAssociatedIcon(Environment.ProcessPath!); StartPosition = FormStartPosition.CenterScreen; FormBorderStyle = FormBorderStyle.FixedSingle; MaximizeBox = false; Font = new Font("Segoe UI", 10); AutoScaleMode = AutoScaleMode.Dpi; AutoScaleDimensions = new SizeF(96, 96); ClientSize = new Size(404, 684); AutoScroll = true;
+                  if (!smoke && File.Exists(file)) try { settings = JsonSerializer.Deserialize<Pref>(ProtectedData.Unprotect(File.ReadAllBytes(file), null, DataProtectionScope.CurrentUser))!; } catch { settings = new(); MessageBox.Show("Saved profile could not be read. Reimport it."); }
+                  void Put(Control c, int x, int y, int w, int h, float size = 10, bool bold = false) { c.SetBounds(x, y, w, h); c.Font = new Font("Segoe UI", size, bold ? FontStyle.Bold : FontStyle.Regular); if (c is Button b) { b.FlatStyle = FlatStyle.Flat; b.FlatAppearance.BorderSize = 0; b.Cursor = Cursors.Hand; b.UseVisualStyleBackColor = false; } if (c is Label l) { l.TextAlign = ContentAlignment.MiddleCenter; l.AutoEllipsis = true; l.UseMnemonic = false; } Controls.Add(c); }
+                  Put(lang, 24, 14, 76, 30); Put(support, 166, 12, 72, 34, 10, true); support.Padding=Padding.Empty; Put(theme, 324, 14, 56, 30); Put(title, 20, 49, 364, 49, 26, true); Put(sub, 20, 98, 364, 23, 11); Put(status, 10, 127, 384, 31, 15); Put(detail, 15, 160, 374, 26); Put(remain, 10, 188, 384, 25, 11); Put(server, 26, 226, 259, 32, 11); server.FlatStyle = FlatStyle.Flat; server.DropDownHeight = 320; server.DropDownStyle = ComboBoxStyle.DropDownList; Put(find,289,225,89,31); find.Click+=(_,_)=>SearchList(); settings.Proxy=false;
+                  server.KeyDown += (_, e) => { if (e.KeyCode == Keys.Enter && server.SelectedIndex < 0) { var i = names.FindIndex(n => n.Contains(server.Text, StringComparison.OrdinalIgnoreCase)); if (i >= 0) { server.SelectedIndex = i + 1; settings.Selected = names[i]; Save(); } e.SuppressKeyPress = true; } };
+                  Put(tun, 26, 265, 175, 33, 10, true); Put(proxy, 203, 265, 175, 33, 10, true); Put(big, 118, 314, 168, 168, 14, true); Put(next, 303, 375, 46, 46, 16, true);
+                  foreach (var b in new[] { big, next }) { void Shape() { using var path = new GraphicsPath(); path.AddEllipse(b.ClientRectangle); b.Region?.Dispose(); b.Region = new Region(path); } Shape(); b.Resize += (_, _) => Shape(); b.Paint += (_, e) => { e.Graphics.SmoothingMode = SmoothingMode.AntiAlias; using var pen = new Pen(Color.FromArgb(90, 255, 255, 255), 3); e.Graphics.DrawEllipse(pen, 2, 2, b.Width - 5, b.Height - 5); }; }
+                  Put(stats, 12, 486, 380, 22, 9); Put(gift, 173, 509, 58, 34, 15); Put(last, 18, 545, 368, 22, 9); Put(sync, 26, 572, 352, 36, 11, true); Put(import, 26, 615, 352, 36, 11, true); Put(hint, 4, 654, 396, 24, 8);
+                  support.Text = "SOS"; title.Text = "AsadVPN"; lang.Text = "EN | فا"; theme.Text = "🎨"; gift.Text = "🎁"; next.Text = "▶|";
+                  if (settings.Profile != "") try { LoadProfile(JsonSerializer.Deserialize<JsonElement>(settings.Profile)); } catch { ready = false; }
+                  lang.Click += (_, _) => { settings.Fa = !settings.Fa; if (ready) server.Items[0] = L("Auto (fastest)", "خودکار (سریع‌ترین)"); message = ""; Save(); PaintUI(); }; theme.Click += (_, _) => { settings.Theme = (settings.Theme + 1) % 10; Save(); PaintUI(); };
+                  support.Click += (_, _) => Process.Start(new ProcessStartInfo("https://t.me/VPTsupport") { UseShellExecute = true }); gift.Click += (_, _) => { const string a = "0xd4bc0ea63f6dae921694c9a77ee49ae5d8385df8"; if (MessageBox.Show(this, "Binance Smart Chain\n" + a + L("\nCopy address?", "\nکپی آدرس؟"), L("Donations", "حمایت مالی"), MessageBoxButtons.YesNo) == DialogResult.Yes) Clipboard.SetText(a); };
+                  tun.Click += (_, _) => Mode(false);  import.Click += (_, _) => Import(); sync.Click += async (_, _) => await UpdateList(true);
+                  big.Click += async (_, _) => await Toggle(); next.Click += (_, _) => Next(); server.SelectionChangeCommitted += (_, _) => { settings.Selected = server.SelectedItem?.ToString() ?? ""; Save(); };
+                  tray.Icon = Icon; tray.DoubleClick += (_, _) => Open(); tray.ContextMenuStrip = menu; tray.Visible = !smoke; reconnect.Checked = settings.Auto; reconnect.CheckOnClick = true; reconnect.Click += (_, _) => { settings.Auto = reconnect.Checked; Save(); };
+                  FormClosing += (_, e) => { if (e.CloseReason == CloseReason.UserClosing && !leaving) { e.Cancel = true; Hide(); return; } if (busy) { e.Cancel = true; Quit(); } }; FormClosed += (_, _) => { clock.Stop(); tray.Visible = false; tray.Dispose(); }; Resize += (_, _) => { if (WindowState == FormWindowState.Minimized) Hide(); };
+                  Shown += (_, _) => { if (Height > Screen.FromControl(this).WorkingArea.Height) { Height = Screen.FromControl(this).WorkingArea.Height; Top = Screen.FromControl(this).WorkingArea.Top; } };
+                  PaintUI(); clock.Tick += async (_, _) => { RefreshStats(); if (ready && !busy && !refreshing && !leaving && DateTime.UtcNow - attempt > TimeSpan.FromHours(4) && DateTime.UtcNow - settings.Sync > TimeSpan.FromHours(4) && Get(root, "updateUrl") != "") await UpdateList(false); }; if (!smoke) clock.Start();
+              }
+              void Mode(bool proxyMode) { settings.Proxy = proxyMode; Save(); PaintUI(); }
+              void Open() { Show(); WindowState = FormWindowState.Normal; Activate(); }
+              void Quit() { leaving = true; switchNext = false; if (busy) { request?.Cancel(); PaintUI(); } else Close(); }
+              void Next() { if (!leaving && online && names.Count > 1) { switchNext = true; request?.Cancel(); } }
+              void RefreshStats() { if (online) { settings.Used = usedStart + Interlocked.Read(ref rx) + Interlocked.Read(ref tx); stats.Text = $"{DateTime.UtcNow - start:hh\\:mm\\:ss}    ↓ {rx / 1048576d:F1} MB    ↑ {tx / 1048576d:F1} MB"; if (Expired) request?.Cancel(); if (DateTime.UtcNow.Second % 15 == 0) Save(); } else stats.Text = message; }
+              void PaintUI()
+              {
+                  Color C(int i) => ColorTranslator.FromHtml(themes[settings.Theme][i]); BackColor = C(0); ForeColor = C(3); foreach (Control c in Controls) { c.ForeColor = C(3); c.BackColor = c is Button or ComboBox ? C(2) : C(0); }
+                  title.ForeColor = lang.ForeColor = sync.ForeColor = C(1); support.ForeColor = Color.White; support.BackColor = Color.Firebrick; gift.BackColor = C(0); next.BackColor = Color.DarkSlateBlue; next.ForeColor = Color.White; foreach (var c in new[] { last, hint, sub, detail }) c.ForeColor = C(4); remain.ForeColor = C(8);
+                  bool stopping = busy && request?.IsCancellationRequested == true; string action = stopping ? L("Stopping…", "در حال توقف") : online ? L("DISCONNECT", "قطع") : busy ? L("CANCEL", "لغو") : L("CONNECT", "اتصال");
+                  status.Text = stopping ? L("Disconnecting…", "در حال قطع…") : online ? L("Connected", "متصل") : busy ? L("Connecting…", "در حال اتصال…") : L("Disconnected", "قطع"); status.ForeColor = online ? C(5) : C(3); sub.Text = Num("dataLimitBytes") > 0 ? $"{settings.Used / 1073741824d:F2} / {Num("dataLimitBytes") / 1073741824d:F2} GB" : L("Unlimited · Fast", "نامحدود • سریع");
+                  detail.Text = blocked ? L("Cleanup incomplete • check log", "پاک‌سازی ناقص • بررسی گزارش") : conflict!=null ? conflict : busy && current > 0 ? names[current - 1] : ready ? L("Ready", "آماده") : L("Import an encrypted profile", "پروفایل را وارد کنید"); long days = (long)Math.Ceiling((Num("expiry") - DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) / 86400000d); remain.Text = !ready ? "" : Expired ? L("Expired or quota reached", "پایان اعتبار یا حجم") : L(days + " days remaining", days + " روز باقیمانده");
+                  big.Text = conflict!=null&&!busy?L("RECHECK","بررسی مجدد"):blocked?L("CHECK LOG","بررسی گزارش"):action; big.BackColor = conflict!=null&&!busy?Color.DarkSlateBlue:blocked?Color.DimGray:online ? Color.FromArgb(201, 51, 51) : busy ? Color.DarkGoldenrod : ControlPaint.Dark(C(1), 0.12f); big.ForeColor = Color.White; big.Enabled = !stopping && !refreshing && !blocked && (busy || !Expired); next.Visible = online && !stopping && names.Count > 1;
+                  tun.Text = L("Tunnel", "تونل"); proxy.Text = L("Proxy · Off", "پروکسی • غیرفعال"); var active = settings.Proxy ? proxy : tun; active.BackColor = C(1); active.ForeColor = C(0); server.Enabled = ready && !busy && !refreshing; find.Text=L("Search","جستجو");find.Enabled=server.Enabled;proxy.Enabled=false;tun.Enabled = import.Enabled = !busy && !refreshing; sync.Enabled = !busy && !refreshing && ready && !Expired && Get(root, "updateUrl") != "";
+                  sync.Text = refreshing ? L("Updating…", "در حال به‌روزرسانی") : L("↻  UPDATE SERVERS", "به‌روزرسانی سرورها"); import.Text = L("IMPORT PROFILE", "وارد کردن پروفایل"); last.Text = settings.Sync == default ? "" : L("Last sync: ", "آخرین همگام‌سازی: ") + settings.Sync.ToLocalTime().ToString("MMM d, HH:mm", CultureInfo.InvariantCulture);
+                  hint.Text = settings.Proxy ? "HTTP CONNECT / SOCKS5   127.0.0.1:10809" : L("IPv4   ·   Close to tray   ·   Exit via tray menu", "IPv4 • بستن به سینی سیستم • خروج از منو"); RefreshStats(); tray.Text = "AsadVPN · " + status.Text; menu.Items.Clear(); menu.Items.Add(L("Open AsadVPN", "نمایش"), null, (_, _) => Open()); menu.Items.Add(action, null, async (_, _) => await Toggle()).Enabled = big.Enabled; menu.Items.Add(L("Next server", "سرور بعدی"), null, (_, _) => Next()).Enabled = online; reconnect.Text = L("Automatic reconnect", "اتصال مجدد خودکار"); menu.Items.Add(reconnect); menu.Items.Add(L("Reset EAP choices", "پاک کردن تنظیمات EAP"), null, (_, _) => { settings.Legacy.Clear(); settings.Standard.Clear(); Save(); }).Enabled = !busy; menu.Items.Add(L("Open log folder", "پوشه گزارش"), null, (_, _) => Process.Start(new ProcessStartInfo(folder) { UseShellExecute = true })); menu.Items.Add(L("Exit", "خروج"), null, (_, _) => Quit());
+              }
+              async Task<int[]> Rank(CancellationToken token) { var scores = new int[names.Count]; Array.Fill(scores, 99999); await Parallel.ForEachAsync(Enumerable.Range(0, names.Count), new ParallelOptions { MaxDegreeOfParallelism = 12, CancellationToken = token }, async (i, c) => { try { using var p = new Ping(); var h = Get(root.GetProperty("servers")[i], "addr"); var a = (await Dns.GetHostAddressesAsync(h, c).WaitAsync(TimeSpan.FromSeconds(2), c)).First(x => x.AddressFamily == AddressFamily.InterNetwork); var r = await p.SendPingAsync(a, 850); if (r.Status == IPStatus.Success) scores[i] = (int)r.RoundtripTime; } catch { } }); return Enumerable.Range(1, names.Count).OrderBy(i => scores[i - 1]).ToArray(); }
+              Button find=new();
+              bool searching;
+              void SearchList(){
+               if(!ready||busy||refreshing||searching)return;
+               searching=true;
+               try{
+               using var f=new Form{Text=L("Find a server","جستجوی سرور"),StartPosition=FormStartPosition.CenterParent,ClientSize=new Size(410,430),Font=Font,BackColor=BackColor,ForeColor=ForeColor,MinimizeBox=false,MaximizeBox=false,FormBorderStyle=FormBorderStyle.FixedDialog};
+               var q=new TextBox{Dock=DockStyle.Top,PlaceholderText=L("Number, name, address or identity","شماره، نام، آدرس یا شناسه")};
+               var list=new ListBox{Dock=DockStyle.Fill,BackColor=server.BackColor,ForeColor=server.ForeColor,IntegralHeight=false};
+               var choose=new Button{Text=L("Select","انتخاب"),Dock=DockStyle.Bottom,Height=38,FlatStyle=FlatStyle.Flat};
+               f.Controls.Add(list);f.Controls.Add(q);f.Controls.Add(choose);f.AcceptButton=choose;
+               var ids=new List<int>();
+               void Filter(){string t=q.Text.Trim();ids.Clear();list.BeginUpdate();list.Items.Clear();
+               for(int i=0;i<=names.Count;i++){string label=server.Items[i]!.ToString()!;string key=label;
+               if(i>0){var item=root.GetProperty("servers")[i-1];key+=" "+Get(item,"addr")+" "+Get(item,"remoteId");}
+               if(!key.Contains(t,StringComparison.OrdinalIgnoreCase))continue;ids.Add(i);list.Items.Add(label);}
+               list.EndUpdate();if(ids.Count>0)list.SelectedIndex=int.TryParse(t,out int number)&&ids.Contains(number)?ids.IndexOf(number):0;}
+               void Pick(){if(list.SelectedIndex<0)return;server.SelectedIndex=ids[list.SelectedIndex];settings.Selected=server.Text;Save();f.Close();}
+               q.TextChanged+=(_,_)=>Filter();q.KeyDown+=(_,e)=>{if(e.KeyCode==Keys.Down)list.Focus();};list.DoubleClick+=(_,_)=>Pick();choose.Click+=(_,_)=>Pick();f.Shown+=(_,_)=>q.Focus();Filter();f.ShowDialog(this);
+               }finally{searching=false;}
+              }
+              string? conflict;
+              string? Conflict(){
+                  try{
+                      var reason=Quick.Check(Log);
+                      return reason switch {1=>L("Engine running • check log", "موتور فعال است"), 2=>L("Existing dhc-vpn adapter • check log", "آداپتور موجود است"), _=>null};
+                  }catch(Exception ex){Log("Preflight error: "+ex.GetType().Name);return L("Cannot inspect adapters", "خطا در بررسی آداپتور");}
+              }
+              async Task Toggle()
+              {
+                  if (busy) { request?.Cancel(); PaintUI(); return; }
+                  if (Expired || blocked || refreshing || searching) return;
+                  bool again=conflict!=null;conflict=Conflict();
+                  if(conflict!=null||again){message=conflict==null?L("Clear • press Connect", "آماده اتصال"):L("Close old VPN clients, then recheck", "کلاینت قبلی را ببندید");PaintUI();return;}
+                  var index = server.SelectedIndex; if (index < 0) { if (int.TryParse(server.Text, out var typed) && typed >= 1 && typed <= names.Count) index = typed; else index = names.FindIndex(x => x.Contains(server.Text, StringComparison.OrdinalIgnoreCase)) + 1; }
+                  if (index > 0) server.SelectedIndex = index; if (index == 0 && server.SelectedIndex < 0) { MessageBox.Show(L("Select a server from the list.", "سرور را انتخاب کنید")); return; }
+                  if (!settings.Warned) { if (MessageBox.Show(this, L("Use trusted profiles only. Tunnel changes system IPv4 routing and uses Cloudflare DNS on the temporary adapter. Proxy is local TCP only. No kill switch; reconnect may expose normal internet. Auto ranks by ping. Continue?", "فقط پروفایل مورد اعتماد. تونل مسیر IPv4 و DNS را تغییر می‌دهد. پروکسی محلی است. هنگام قطع، اینترنت عادی فعال می‌شود. ادامه؟"), Text, MessageBoxButtons.YesNo) != DialogResult.Yes) return; settings.Warned = true; }
+                  settings.Selected = index == 0 ? "" : names[index - 1]; Save(); int retries = 0; bool cycle = false;
+                  do
+                  {
+                      switchNext = false; seen = false; rejected = false; busy = true; cleanExit = true; request = new(); var ct = request.Token; message = ""; current = index; PaintUI();
+                      try
+                      {
+                          if (retries > 0) { message = L("Reconnecting…", "اتصال مجدد…"); await Task.Delay(2000 * retries, ct); }
+                          if (index == 0 || cycle) { if (ranked.Length == 0) { message = L("Checking latency…", "سنجش تأخیر…"); ranked = await Task.Run(() => Rank(ct)); } current = cycle ? ranked[(Array.IndexOf(ranked, index) + 1) % ranked.Length] : ranked[retries % ranked.Length]; }
+                          if (cycle) { server.SelectedIndex = current; index = current; settings.Selected = names[index - 1]; }
+                          cycle = false; message = ""; PaintUI();
+                          await Task.Run(() => RunEngine(current, !settings.Proxy, ct));
+                      }
+                      catch (OperationCanceledException) { }
+                      catch (Exception ex) { Log("Session: " + ex.GetType().Name); }
+                      if (online) RefreshStats(); online = false; Save(); if(conflict!=null){message=conflict;break;} if (!cleanExit) { blocked = true; message = L("Check network and logs before restart", "وضعیت شبکه را بررسی کنید"); break; }
+                      if (leaving || Expired) break;
+                      if (switchNext) { index = current; cycle = true; retries = 0; continue; }
+                      if (ct.IsCancellationRequested) { message = ""; break; }
+                      message = L("Connection failed • see tray log", "اتصال ناموفق • گزارش را ببینید");
+                      if (rejected || !settings.Auto || ++retries > 2 || (!seen && index != 0 && retries == 1)) break;
+                  } while (true);
+                  busy = false; current = 0; request?.Dispose(); request = null; PaintUI(); if (leaving) Close();
+              }
+              async Task RunEngine(int n, bool full, CancellationToken stop)
+              {
+                  var s = root.GetProperty("servers")[n - 1]; var host = Get(s, "addr"); var id = Get(s, "remoteId"); var pem = Get(s, "caCert");
+                  var user = Get(s, "username", Get(root, "username")); var pass = Get(s, "password", Get(root, "password"));
+                  if (id.Length == 0) id = host;
+                  bool Safe(string x) => x.Length is > 0 and < 256 && !x.Any(char.IsControl) && !x.Contains('*') && !x.StartsWith('%');
+                  if (!Safe(user) || !Safe(id) || pass.Length is 0 or > 4096 || Uri.CheckHostName(host) is not (UriHostNameType.Dns or UriHostNameType.IPv4)) { Log("Unsupported identity, gateway or credential format"); throw new InvalidDataException(); }
+                  Log($"#{n} {Uri.CheckHostName(host)} separate ID={host != id}");
+
+                  X509Certificate2? cert = null; bool ca = false;
+                  if (!string.IsNullOrWhiteSpace(pem))
+                  {
+                      if (pem.Split("-----BEGIN CERTIFICATE-----").Length != 2) { Log("Expected one PEM certificate"); throw new InvalidDataException(); }
+                      cert = X509Certificate2.CreateFromPem(pem); ca = cert.Extensions.OfType<X509BasicConstraintsExtension>().Any(x => x.CertificateAuthority);
+                      Log((ca ? "CA" : "Leaf") + " expires UTC " + cert.NotAfter.ToUniversalTime().ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture));
+                      if (DateTime.Now < cert.NotBefore || DateTime.Now > cert.NotAfter) { Log("Certificate outside validity period"); throw new InvalidDataException(); }
+
+                  }
+                  else Log("Trust: Windows machine roots copied into this session only");
+                  bool eligible = cert != null && !ca && Get(s, "remoteId").Length == 0 && Uri.CheckHostName(host) == UriHostNameType.IPv4;
+                  var pin = eligible ? cert!.GetCertHashString(HashAlgorithmName.SHA256) : "";
+                  bool legacy = eligible && settings.Legacy.Contains(pin);
+                  if (eligible && !legacy && !settings.Standard.Contains(pin))
+                  {
+                      var a = (DialogResult)Invoke(() => MessageBox.Show(this, L("Pinned server: ", "سرور: ") + host + "\nSHA256: " + pin + L("\nUse weaker legacy EAP-MD5? Yes only for a trusted provider that requires it. No = MSCHAPv2. Remembered for this certificate.", "\nروش ضعیف‌تر MD5؟ فقط برای سرور مورد اعتماد که نیاز دارد. خیر = MSCHAPv2. انتخاب ذخیره می‌شود."), "AsadVPN", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Warning));
+                      if (a == DialogResult.Cancel) { request?.Cancel(); return; }
+                      legacy = a == DialogResult.Yes; (legacy ? settings.Legacy : settings.Standard).Add(pin); Invoke(Save);
+                  }
+                  Log("RC2.1 Tunnel session #"+n); conflict=Conflict();if(conflict!=null)return;
+                  var before = NetworkInterface.GetAllNetworkInterfaces().Select(x => x.Id).ToHashSet();
+                  IPAddress Source(IPAddress dest) { using var sock = new Socket(dest.AddressFamily, SocketType.Dgram, ProtocolType.Udp); sock.Connect(dest, 443); return ((IPEndPoint)sock.LocalEndPoint!).Address; }
+                  string[] Audit(string stage, IPAddress? tunnel = null)
+                  {
+                      try
+                      {
+                          var dns = NetworkInterface.GetAllNetworkInterfaces().Where(x => x.OperationalStatus == OperationalStatus.Up && x.NetworkInterfaceType != NetworkInterfaceType.Loopback).SelectMany(x => x.GetIPProperties().DnsAddresses).Distinct().ToArray();
+                          int via = 0, other = 0, v6 = 0, unknown = 0;
+                          foreach (var dest in dns)
+                          {
+                              if (dest.AddressFamily == AddressFamily.InterNetworkV6) { v6++; continue; }
+                              try { if (Source(dest).Equals(tunnel)) via++; else other++; } catch (SocketException) { unknown++; }
+                          }
+                          Log(stage + " configured DNS targets: IPv4=" + (via + other + unknown) + " IPv6=" + v6 + (tunnel == null ? "" : " IPv4 via tunnel=" + via + " other=" + other + " unknown=" + unknown));
+                          try { _ = Source(IPAddress.Parse("2606:4700:4700::1111")); Log(stage + " IPv6 route sample: source selected outside IPv4 tunnel"); }
+                          catch (SocketException) { Log(stage + " IPv6 route sample: no source selected"); }
+                          return dns.Select(x => x.ToString()).OrderBy(x => x).ToArray();
+                      }
+                      catch (Exception ex) { Log(stage + " audit unavailable: " + ex.GetType().Name); return [Guid.NewGuid().ToString()]; }
+                  }
+                  var dnsBefore = Audit("Before");
+                  var gateway = host;
+                  IPAddress[] samples = []; IPAddress[] original = [];
+                  {
+                      var peer = (await Dns.GetHostAddressesAsync(host, stop)).First(x => x.AddressFamily == AddressFamily.InterNetwork);
+                      gateway = peer.ToString(); samples = [IPAddress.Parse("1.0.0.1"), IPAddress.Parse("208.67.222.222"), peer];
+                      original = samples.Select(Source).ToArray(); Log("Recorded Windows IPv4 source choices for both halves and gateway");
+                  }
+                  var dir = Path.Combine(AppContext.BaseDirectory, "engine");
+                  var psi = new ProcessStartInfo(Path.Combine(dir, "charon-svc.exe")) { WorkingDirectory = dir, UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, StandardInputEncoding = new UTF8Encoding(false) };
+                  psi.Environment["STRONGSWAN_CONF"] = "strongswan.conf";
+                  bool omit = cert != null && !ca && Get(s, "remoteId").Length == 0;
+                  if (omit && !cert!.MatchesHostname(host, false, false)) { Log("Pinned certificate SAN does not match gateway; test stopped"); throw new InvalidDataException(); }
+                  psi.Environment.Remove("ASAD_PINNED_SAN");
+                  if (omit) psi.Environment["ASAD_PINNED_SAN"] = "1";
+                  Log(omit ? "Pinned leaf: Android certificate identity matching" : "Explicit IDr hint retained");
+                  psi.CreateNoWindow = true; psi.Environment.Remove("ASAD_PROXY"); if (!full) psi.Environment["ASAD_PROXY"] = "1";
+                  stop.ThrowIfCancellationRequested(); using var p = Process.Start(psi)!; cleanExit = false;
+                  var signals = new[] { "ASAD stage hosts", "ASAD done hosts", "ASAD stage workers", "ASAD done workers", "ASAD stage plugins", "ASAD done plugins", "EAP authentication failed", "ASAD closing charon", "ASAD closed charon", "ASAD closing library", "ASAD closed library", "received AUTHENTICATION_FAILED notify error", "no trusted RSA public key", "no trusted ECDSA public key", "identity mismatch", "EAP method EAP_MSCHAPV2 succeeded", "kernel-wintun: ready", "kernel-wintun-capture: ready", "unable to bind socket", "failed to load", "no proposal chosen", "NO_PROPOSAL_CHOSEN", "received cert", "no trusted", "ASAD pinned identity rule active", "constraint check failed: certificate does not confirm identity", "constraint check failed: peer not authenticated with peer cert", "constraint check failed: peer not authenticated by CA", "constraint check failed: identity", "constraint check failed", "server requested EAP_MD5 authentication", "requesting EAP_MSCHAPV2 authentication, sending EAP_NAK", "EAP method EAP_MD5 succeeded", "EAP_IDENTITY", "EAP_MSCHAPV2", "EAP_TTLS", "EAP_TLS", "EAP_GTC", "EAP_MD5", "EAP_PEAP", "EAP method", "authentication failed", "AUTHENTICATION_FAILED", "authentication of", "no EAP key", "no shared key", "established between", "CHILD_SA", "TS_UNACCEPTABLE", "virtual IP", "retransmit", "giving up", "failed to install", "unable to install", "not supported", "certificate invalid", "signature validation failed", "WintunCreateAdapter failed", "WinDivertOpen failed" };
+                  void Classify(string line) { if (line.Contains("authentication failed", StringComparison.OrdinalIgnoreCase) || line.Contains("AUTHENTICATION_FAILED")) rejected = true; foreach (var tag in signals) if (line.Contains(tag, StringComparison.OrdinalIgnoreCase)) { Log("Engine marker: " + tag); break; } }
+                  var stderr = Task.Run(async () => { while (await p.StandardError.ReadLineAsync() is string line) Classify(line); });
+                  async Task<string> Reply() { while (await p.StandardOutput.ReadLineAsync() is string line) { if (line.StartsWith("@ASAD:")) return line; Classify(line); } throw new EndOfStreamException(); }
+                  async Task<bool> Send(Packet m) { var line = Convert.ToHexString(m.ToArray()); if (line.Length > 262140) throw new InvalidDataException(); await p.StandardInput.WriteLineAsync(line).WaitAsync(TimeSpan.FromSeconds(10)); return await Reply().WaitAsync(TimeSpan.FromSeconds(50)) == "@ASAD:OK"; }
+                  try
+                  {
+                      Log("Starting independent strongSwan daemon"); if (await Reply().WaitAsync(TimeSpan.FromSeconds(35)) != "@ASAD:READY") return;
+                      if (cert == null)
+                      {
+                          using var store = new X509Store(StoreName.Root, StoreLocation.LocalMachine); store.Open(OpenFlags.ReadOnly); int count = 0;
+                          foreach (var c in store.Certificates) { if (c.NotAfter > DateTime.Now && c.NotBefore <= DateTime.Now && c.Extensions.OfType<X509BasicConstraintsExtension>().Any(x => x.CertificateAuthority) && await Send(new Packet("load-cert").K("type", "X509").K("flag", "CA").Bytes("data", c.RawData))) count++; }
+                          Log("Roots accepted: " + count); if (count == 0) return;
+                      }
+                      stop.ThrowIfCancellationRequested(); var m = new Packet("load-conn").Start("asad").K("version", "2").K("encap", "yes").L("remote_addrs", gateway).L("vips", "0.0.0.0");
+                      void Proposals(string name, string key) { var v = Get(root, key); if (!string.IsNullOrWhiteSpace(v)) m.L(name, v.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)); }
+                      Proposals("proposals", "ikeProposal");
+                      m.Start("local").K("auth", legacy ? "eap-md5" : "eap-mschapv2").K("id", user).K("eap_id", user).End().Start("remote").K("auth", "pubkey").K("id", id);
+                      if (cert != null) m.BinaryList(ca ? "cacerts" : "certs", cert.RawData);
+                      m.End().Start("children").Start("probe").L("remote_ts", full ? new[] { "0.0.0.0/1", "128.0.0.0/1" } : new[] { "0.0.0.0/0" }); Proposals("esp_proposals", "espProposal"); m.End().End().End();
+                      if (!await Send(m)) { Log("Connection definition rejected; check identity, cert and proposals"); return; }
+                      stop.ThrowIfCancellationRequested(); if (!await Send(new Packet("load-shared").K("type", "EAP").K("data", pass).L("owners", user))) { Log("Secret registration rejected"); return; }
+                      Log("Initiating IKEv2 and diagnostic CHILD_SA");
+                      bool ok = await Send(new Packet("initiate").K("child", "probe").K("timeout", "30000")); Log(ok ? "CHILD_SA negotiated" : "Negotiation failed or timed out");
+                      if (ok)
+                      {
+                          try
+                          {
+                              await Task.Delay(1800, stop);
+                              var nic = NetworkInterface.GetAllNetworkInterfaces().Single(x => !before.Contains(x.Id) && x.Name.StartsWith("dhc-vpn", StringComparison.OrdinalIgnoreCase) && x.OperationalStatus == OperationalStatus.Up);
+                              var info = nic.GetIPProperties(); var ip = info.UnicastAddresses.Select(x => x.Address).Single(x => x.AddressFamily == AddressFamily.InterNetwork && !x.ToString().StartsWith("169.254."));
+                              Log("New tunnel IPv4 address found");
+                              bool RoutesOk() => Source(samples[2]).Equals(original[2]) && !ip.Equals(original[2]) && Source(samples[0]).Equals(ip) && Source(samples[1]).Equals(ip);
+                              if (full) { if (!RoutesOk()) { Log("Route check failed: one half or gateway source changed unexpectedly; disconnecting"); throw new InvalidOperationException(); } Log("Both IPv4 samples select tunnel; gateway source unchanged"); }
+                              bool ProxyOk() => samples.Select(Source).SequenceEqual(original);
+                              if (!full && !ProxyOk()) { Log("Proxy changed system route selection; stopping"); throw new InvalidOperationException(); }
+                              using var session = CancellationTokenSource.CreateLinkedTokenSource(stop);
+                              var token = session.Token;
+                              Log(full ? "Starting temporary DNS and IPv6 guard" : "Starting bound proxy"); using var route = full ? new Shield(info.GetIPv4Properties()!.Index, ip) : null;
+                              if (full) Log("Guard active"); using var relay = full ? null : new LocalProxy(ip, info.GetIPv4Properties()!.Index, token);
+                              using (var tcp = new TcpClient(AddressFamily.InterNetwork))
+                              {
+                                  if (!full) LocalProxy.Bind(tcp, ip, info.GetIPv4Properties()!.Index);
+                                  await tcp.ConnectAsync(IPAddress.Parse("1.0.0.1"), 443, token).AsTask().WaitAsync(TimeSpan.FromSeconds(12), token);
+                                  if (!((IPEndPoint)tcp.Client.LocalEndPoint!).Address.Equals(ip)) throw new InvalidOperationException();
+                              }
+                              Audit("During", ip); token.ThrowIfCancellationRequested(); relay?.Start();
+                              Invoke(() => { seen = true; online = true; start = DateTime.UtcNow; usedStart = settings.Used; rx = tx = 0; PaintUI(); });
+                              var sessionTime = Stopwatch.StartNew();
+                              while (!token.IsCancellationRequested && !p.HasExited && (full ? RoutesOk() : ProxyOk()))
+                              {
+                                  var actual = NetworkInterface.GetAllNetworkInterfaces().FirstOrDefault(x => x.Id == nic.Id && x.OperationalStatus == OperationalStatus.Up); if (actual == null) break;
+                                  var st = actual.GetIPStatistics(); Interlocked.Exchange(ref rx, st.BytesReceived); Interlocked.Exchange(ref tx, st.BytesSent);
+                                  if (sessionTime.Elapsed.TotalSeconds >= 45) { sessionTime.Restart(); using var check = new TcpClient(AddressFamily.InterNetwork); if (!full) LocalProxy.Bind(check, ip, info.GetIPv4Properties()!.Index); await check.ConnectAsync(IPAddress.Parse("1.0.0.1"), 443, token).AsTask().WaitAsync(TimeSpan.FromSeconds(10), token); if (!((IPEndPoint)check.Client.LocalEndPoint!).Address.Equals(ip)) break; }
+                                  await Task.Delay(1000, token);
+                              }
+                          }
+                          catch (Exception ex) { Log("Link: " + ex.GetType().Name + " " + ex.HResult + (ex is System.ComponentModel.Win32Exception w ? " native=" + w.NativeErrorCode : "")); }
+                          finally { Invoke(() => { if (online) RefreshStats(); online = false; message = L("Closing tunnel…", "قطع اتصال…"); PaintUI(); }); }
+                      }
+                      if (ok) Log(await Send(new Packet("terminate").K("ike", "asad").K("timeout", "5000")) ? "Termination acknowledged" : "Termination not confirmed");
+                  }
+                  finally
+                  {
+                      var elapsed = Stopwatch.StartNew();
+                      var drain = Task.Run(async () => { while (await p.StandardOutput.ReadLineAsync() is string line) Classify(line); });
+                      bool forced = false;
+                      try { p.StandardInput.Close(); } catch (IOException) { }
+                      if (!p.WaitForExit(12000)) Log("Still waiting for shutdown after 12 seconds");
+                      if (!p.WaitForExit(18000))
+                      {
+                          forced = true;
+                          try { p.Kill(); } catch (InvalidOperationException) { }
+                          if (!p.WaitForExit(5000)) { Log("Child still running; stop testing"); throw new TimeoutException(); }
+                          Log("Forced engine stop; verify network state");
+                      }
+                      var readers = Task.WhenAll(stderr, drain);
+                      bool drained = await Task.WhenAny(readers, Task.Delay(3000)) == readers && readers.IsCompletedSuccessfully;
+                      Log("Shutdown ms: " + elapsed.ElapsedMilliseconds); Log("Engine exit: " + p.ExitCode);
+                      if (!drained) Log("Output reader did not finish cleanly");
+                      bool clean = false;
+                      for (int i = 0; i < 40; i++)
+                      {
+                          await Task.Delay(300);
+                          if (Quick.Busy()) continue;
+                          try { if (!samples.Select(Source).SequenceEqual(original)) continue; } catch (SocketException) { continue; }
+                          clean = true; break;
+                      }
+                      if(!clean)Quick.Check(Log);Log(clean ? "No dhc-vpn adapter or charon process visible" : "Cleanup incomplete: check adapter, engine and routes");
+                      {
+                          if (clean) Log("All three original IPv4 source selections restored");
+                          bool same = dnsBefore.SequenceEqual(Audit("After"));
+                          Log(same ? "Active DNS target set matches baseline" : "DNS targets changed or audit unavailable; stop and inspect");
+                          clean &= same;
+                      }
+                      if (!clean || forced || !drained || p.ExitCode != 0) throw new InvalidOperationException();
+                      Log("Session clean"); cleanExit = true;
+                  }
+              }
+          }
+          static class Quick
+          {
+              public static bool Busy()=>Check(null)!=0;
+              public static int Check(Action<string>? log){
+                  int result=0;
+                  foreach(var p in Process.GetProcessesByName("charon-svc"))using(p){
+                      try{if(p.HasExited){log?.Invoke("Exited process ignored");continue;}}catch(InvalidOperationException){continue;}catch(System.ComponentModel.Win32Exception){}
+                      string origin="unknown";
+                      try{var path=p.MainModule?.FileName;if(path!=null)origin=string.Equals(path,Path.Combine(AppContext.BaseDirectory,"engine","charon-svc.exe"),StringComparison.OrdinalIgnoreCase)?"same folder":"different folder";}catch{}
+                      log?.Invoke($"Preflight: charon-svc PID={p.Id} origin={origin}");result=1;
+                  }
+                  foreach(var x in NetworkInterface.GetAllNetworkInterfaces().Where(x=>x.Name.StartsWith("dhc-vpn",StringComparison.OrdinalIgnoreCase))){
+                      string info="index unavailable";
+                      try{var props=x.GetIPProperties();info=$"index={props.GetIPv4Properties()?.Index} IPv4-count={props.UnicastAddresses.Count(a=>a.Address.AddressFamily==AddressFamily.InterNetwork)}";}catch{}
+                      log?.Invoke($"Preflight: adapter={x.Name} state={x.OperationalStatus} {info}");if(result==0)result=2;
+                  }
+                  if(result==0)log?.Invoke("Preflight: clear");return result;
+              }
+          }
+          sealed class Packet : MemoryStream
+          {
+              public Packet(string cmd) { WriteByte(0); Name(cmd); }
+              void Name(string s) { var a = Encoding.ASCII.GetBytes(s); WriteByte(checked((byte)a.Length)); Write(a); }
+              void Value(byte[] a) { WriteByte(checked((byte)(a.Length >> 8))); WriteByte((byte)(a.Length & 255)); Write(a); }
+              public Packet Start(string n) { WriteByte(1); Name(n); return this; }
+              public Packet End() { WriteByte(2); return this; }
+              public Packet Bytes(string k, byte[] b) { WriteByte(3); Name(k); Value(b); return this; }
+              public Packet K(string k, string v) => Bytes(k, Encoding.UTF8.GetBytes(v));
+              public Packet L(string k, params string[] vs) { WriteByte(4); Name(k); foreach (var v in vs) { WriteByte(5); Value(Encoding.UTF8.GetBytes(v)); } WriteByte(6); return this; }
+              public Packet BinaryList(string k, byte[] v) { WriteByte(4); Name(k); WriteByte(5); Value(v); WriteByte(6); return this; }
+          }
+          '@ | Set-Content -Encoding utf8NoBOM Program.cs
+          @'
+          using System.Net;
+          using System.Net.Sockets;
+          using System.Runtime.InteropServices;
+          using System.Text;
+          using System.Text.Json;
+          using System.Diagnostics;
+          using System.Buffers.Binary;
+          using System.Net.Http;
+          sealed class Shield : IDisposable
+          {
+              [DllImport("Guard.dll", ExactSpelling = true)] static extern uint Guard(uint local, out IntPtr session);
+              [DllImport("fwpuclnt.dll", ExactSpelling = true)] static extern uint FwpmEngineClose0(IntPtr h);
+              IntPtr h;
+              public Shield(int index, IPAddress ip)
+              {
+                  using var proc = Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "netsh.exe"), $"interface ipv4 set dnsservers name={index} source=static address=1.1.1.1 register=none validate=no") { CreateNoWindow = true, UseShellExecute = false })!;
+                  if (!proc.WaitForExit(8000)) { proc.Kill(); throw new TimeoutException(); }
+                  if (proc.ExitCode != 0) throw new InvalidOperationException("Tunnel DNS");
+                  uint err = Guard(BinaryPrimitives.ReadUInt32BigEndian(ip.GetAddressBytes()), out h); if (err != 0) throw new System.ComponentModel.Win32Exception((int)err);
+              }
+              public void Dispose() { if (h != IntPtr.Zero) { FwpmEngineClose0(h); h = IntPtr.Zero; } }
+          }
+          sealed class LocalProxy : IDisposable
+          {
+              readonly TcpListener listener = new(IPAddress.Loopback, 10809); readonly IPAddress ip; readonly int index; readonly CancellationTokenSource quit; readonly HttpClient doh; readonly SemaphoreSlim slots = new(64, 64);
+              public static void Bind(TcpClient c, IPAddress ip, int index) { c.Client.SetSocketOption(SocketOptionLevel.IP, (SocketOptionName)31, IPAddress.HostToNetworkOrder(index)); c.Client.Bind(new IPEndPoint(ip, 0)); }
+              public LocalProxy(IPAddress source, int i, CancellationToken stop) { ip = source; index = i; quit = CancellationTokenSource.CreateLinkedTokenSource(stop); doh = new HttpClient(new SocketsHttpHandler { UseProxy = false, AllowAutoRedirect = false, UseCookies = false, ConnectCallback = async (ctx, ct) => { var c = new TcpClient(AddressFamily.InterNetwork); try { Bind(c, ip, index); await c.ConnectAsync(IPAddress.Parse("1.1.1.1"), 443, ct); return new NetworkStream(c.Client, true); } catch { c.Dispose(); throw; } } }) { MaxResponseContentBufferSize = 65536 }; doh.DefaultRequestHeaders.Accept.ParseAdd("application/dns-json"); }
+              public void Start() { listener.ExclusiveAddressUse = true; listener.Start(64); _ = Serve(quit.Token); }
+              async Task Serve(CancellationToken token) { try { while (true) { await slots.WaitAsync(token); var c = await listener.AcceptTcpClientAsync(token); _ = Handle(c, token); } } catch { if (!token.IsCancellationRequested) quit.Cancel(); } }
+              static bool Public(IPAddress a) { var b = a.GetAddressBytes(); return b.Length == 4 && b[0] != 0 && b[0] != 10 && b[0] != 127 && b[0] < 224 && !(b[0] == 169 && b[1] == 254) && !(b[0] == 172 && b[1] >= 16 && b[1] < 32) && !(b[0] == 192 && b[1] == 168) && !(b[0] == 100 && b[1] >= 64 && b[1] < 128); }
+              async Task<IPAddress> Resolve(string host, CancellationToken ct) { if (IPAddress.TryParse(host, out var a) && Public(a)) return a; if (Uri.CheckHostName(host) != UriHostNameType.Dns) throw new InvalidDataException(); using var d = JsonDocument.Parse(await doh.GetStringAsync("https://cloudflare-dns.com/dns-query?type=A&name=" + Uri.EscapeDataString(host), ct)); return d.RootElement.GetProperty("Answer").EnumerateArray().Where(x => x.GetProperty("type").GetInt32() == 1).Select(x => IPAddress.Parse(x.GetProperty("data").GetString()!)).First(Public); }
+              async Task Handle(TcpClient local, CancellationToken token)
+              {
+                  try
+                  {
+                      using (local) using (var remote = new TcpClient(AddressFamily.InterNetwork)) using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(token))
+                      {
+                          timeout.CancelAfter(20000); var ct = timeout.Token; var s = local.GetStream(); async Task<byte[]> Read(int n) { var b = new byte[n]; await s.ReadExactlyAsync(b, ct); return b; }
+                          var first = (await Read(1))[0]; bool socks = first == 5; string host; int port; byte[]? header = null;
+                          if (socks)
+                          {
+                              var methods = await Read((await Read(1))[0]); if (!methods.Contains((byte)0)) return; await s.WriteAsync(new byte[] { 5, 0 }, ct); var req = await Read(4); if (req[0] != 5 || req[1] != 1 || req[2] != 0) return;
+                              if (req[3] == 1) host = new IPAddress(await Read(4)).ToString(); else if (req[3] == 3) host = Encoding.ASCII.GetString(await Read((await Read(1))[0])); else return; port = BinaryPrimitives.ReadUInt16BigEndian(await Read(2));
+                          }
+                          else
+                          {
+                              var bytes = new List<byte> { first }; while (bytes.Count < 16384) { bytes.Add((await Read(1))[0]); if (bytes.Count >= 4 && bytes[^4] == 13 && bytes[^3] == 10 && bytes[^2] == 13 && bytes[^1] == 10) break; }
+                              if (bytes.Count >= 16384) return; var lines = Encoding.ASCII.GetString(bytes.ToArray()).Split("\r\n"); var parts = lines[0].Split(' '); if (parts.Length != 3) return;
+                              bool connect = parts[0] == "CONNECT"; var u = new Uri(connect ? "https://" + parts[1] : parts[1]); if (!connect && u.Scheme != "http" || u.UserInfo != "") return; host = u.IdnHost; port = u.Port;
+                              if (!connect) { var rest = lines.Skip(1).Where(x => x.Length > 0 && !x.StartsWith("Proxy-", StringComparison.OrdinalIgnoreCase) && !x.StartsWith("Connection:", StringComparison.OrdinalIgnoreCase) && !x.StartsWith("Host:", StringComparison.OrdinalIgnoreCase)); header = Encoding.ASCII.GetBytes(parts[0] + " " + u.PathAndQuery + " HTTP/1.1\r\nHost: " + u.Authority + "\r\nConnection: close\r\n" + string.Join("\r\n", rest) + (rest.Any() ? "\r\n" : "") + "\r\n"); }
+                          }
+                          var address = await Resolve(host, ct); Bind(remote, ip, index); await remote.ConnectAsync(address, port, ct); var dst = remote.GetStream(); if (header != null) await dst.WriteAsync(header, ct); else await s.WriteAsync(socks ? new byte[] { 5, 0, 0, 1, 0, 0, 0, 0, 0, 0 } : Encoding.ASCII.GetBytes("HTTP/1.1 200 Connection Established\r\n\r\n"), ct);
+                          timeout.CancelAfter(Timeout.Infinite); var a = s.CopyToAsync(dst, ct); var b = dst.CopyToAsync(s, ct); await Task.WhenAny(a, b); timeout.Cancel(); try { await Task.WhenAll(a, b); } catch { }
+                      }
+                  }
+                  catch { local.Dispose(); }
+                  finally { slots.Release(); }
+              }
+              public void Dispose() { quit.Cancel(); listener.Stop(); doh.Dispose(); quit.Dispose(); }
+          }
+          '@ | Set-Content -Encoding utf8NoBOM Network.cs
+          $icon = @'
+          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
+          6oWeAAAAAElFTkSuQmCC
+          '@
+          [IO.File]::WriteAllBytes("$pwd\lion.ico",[Convert]::FromBase64String($icon))
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) {throw 'MSVC tools missing'}
+          @"
+          @echo off
+          call "$vs\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          cl /nologo /EHsc /O2 /MT /LD Guard.cpp /link /OUT:..\release\Guard.dll
+          "@ | Set-Content -Encoding ascii native.cmd
+          & .\native.cmd
+          if ($LASTEXITCODE) {throw 'Guard build failed'}
+          dotnet publish AsadVPN.csproj -c Release -r win-x64 --self-contained true -o ../release -p:DebugType=None
+          if ($LASTEXITCODE) {throw 'Desktop build failed'}
+          Set-Location ../release
+          $p=Start-Process -FilePath "$pwd\AsadVPN.exe" -ArgumentList '--self-test' -PassThru
+          if (!$p.WaitForExit(45000)) {$p.Kill();throw 'Smoke test timed out'}
+          if ($p.ExitCode -ne 0) {throw "Self-test failed: $($p.ExitCode)"}
+          'AES-GCM roundtrip, tamper rejection and UI construction passed.'
+          @'
+          AsadVPN 1.0 RC2.1 | Windows x64 | Private testing only
+          Uses dhc-labs/dhc-vpn-client (2fe81ca), strongSwan 6.0.6, Wintun 0.14.1 and WinDivert 2.2.2.
+          Modified engine source recipe in build.yml. See licenses. Complete licensing/source and signing review before distribution.
+          Use a trusted administrator account. Exit from tray before uninstalling, replacing files, or running another client.
+          Import encrypted profile, then select the one-line key file. Saved to current user's DPAPI vault in %LOCALAPPDATA%\AsadVPN.
+          Only trusted profiles: shared profile keys do not prove publisher identity. Remove state.dat while closed to forget profile.
+          Server search: type part of a name and press Enter or choose by number. Auto ranks via ICMP, not throughput.
+          Legacy MD5: approve only for a known pinned provider. Reset decisions from tray. Never send your key to support.
+          Update servers: HTTPS direct response, no redirects. Auto-check after four hours when idle; preserves original expiry and quota.
+          Tunnel: IPv4 only, temporary adapter DNS 1.1.1.1, temporary filters for standard DNS and global IPv6. No kill switch.
+          Proxy disabled for RC2.1. Use Search to filter the server list. No installer in this test release.
+          Both modes use 1.0.0.1:443 for connectivity checks. No UDP proxy. Proxy uses high-metric Wintun route, verify system routing before use.
+          During startup, disconnect, or network changes, traffic may use your ordinary connection. No guarantee of leak protection.
+          Exit via tray. Log folder: %LOCALAPPDATA%\AsadVPN. Inspect session.log before sharing.
+          '@ | Set-Content READ-ME.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AsadVPN-1.0-RC2.1-x64-folder
+          path: release/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: engine-build-log
+          path: engine-build.log
+          if-no-files-found: ignore
